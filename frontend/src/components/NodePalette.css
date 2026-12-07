@@ -65,7 +65,9 @@
   --tile: var(--node-l3switch);
 }
 
-.node-palette__item--pc {
+.node-palette__item--pc,
+.node-palette__item--radius,
+.node-palette__item--server {
   --tile: var(--node-pc);
 }
 
@@ -104,7 +106,9 @@
   color: var(--node-l3switch);
 }
 
-.node-palette__item--pc .icon {
+.node-palette__item--pc .icon,
+.node-palette__item--radius .icon,
+.node-palette__item--server .icon {
   color: var(--node-pc);
 }
 

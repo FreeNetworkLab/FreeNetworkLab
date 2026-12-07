@@ -1,5 +1,9 @@
 #!/bin/sh
 # エージェントを裏で動かしてから、FRR公式イメージ本来の起動処理に入る（PID1はtini）
+# `log file syslog@A.B.C.D` は、FRR（frr ユーザー）が / に syslog@A.B.C.D を作って書く。ディレクトリを書かせないために、/ を書き込み可（sticky）にする
+# （イメージのビルドで chmod しても、コンテナのルートには残らないので、起動のたびに行う）
+chmod 1777 /
 /usr/local/bin/fnl-subif-agent &
 /usr/local/bin/fnl-lldpd-start &
+/usr/local/bin/fnl-syslog-fwd &
 exec /usr/lib/frr/docker-start

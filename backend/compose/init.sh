@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# コンテナ版 Free-Networking-labs の初期化と起動（設計：設計メモ（非公開））。何度実行しても安全。
+# コンテナ版 FreeNetworkLab の初期化と起動（設計：設計メモ（非公開））。何度実行しても安全。
 #   1. --local のときだけ .env を作る（JWT の鍵、実行ユーザーのuid/gid、ラボのルート、COMPOSE_FILE）
 #   2. 全サービスを起動する（docker compose up -d）。初回は、init-accounts が JWT の鍵と最初の管理者を作り、パスワードを表示する
 #   イメージ版は、init.sh を使わず docker compose up -d だけでも同じ（パスワードは docker compose logs init-accounts）。

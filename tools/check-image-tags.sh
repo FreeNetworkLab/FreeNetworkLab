@@ -15,4 +15,7 @@ check() { # $1=lab.ts内の名前 $2=composeの環境変数名
 check frr FNL_FRR_TAG
 check l2switch FNL_L2_TAG
 check l3switch FNL_L3_TAG
+check pc FNL_PC_TAG
+check radius FNL_RADIUS_TAG
+check server FNL_SERVER_TAG
 exit $bad

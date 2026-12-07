@@ -42,6 +42,21 @@ export function ensureSwitchConfig(labName: string, switchName: string): Promise
   return postToHelper('/switch-config', { labName, switchName })
 }
 
+// RADIUSサーバーのstartup-config・証明書の保存先radius-config/<名前>/を、deployより前に用意する（2026-11-30追加。/etc/fnl-radiusにbind mountする）
+export function ensureRadiusConfig(labName: string, radiusName: string): Promise<void> {
+  return postToHelper('/radius-config', { labName, radiusName })
+}
+
+// サーバーノードのstartup-config・TFTPのファイルの保存先server-config/<名前>/を、deployより前に用意する（2026-12-02追加。/etc/fnl-serverにbind mountする）
+export function ensureServerConfig(labName: string, serverName: string): Promise<void> {
+  return postToHelper('/server-config', { labName, serverName })
+}
+
+// PCの設定の保存先pc-config/<名前>/を、deployより前に用意する（2026-12-02追加。/etc/fnl-pcにbind mountする）
+export function ensurePcConfig(labName: string, pcName: string): Promise<void> {
+  return postToHelper('/pc-config', { labName, pcName })
+}
+
 // 管理者が、ユーザーのラボのフォルダ（labs/<ユーザー名>/）をまるごと消す（2026-11-18）。ユーザーを消す「前」に呼ぶ。
 // 止まっているラボのフォルダは、APIでは消せない。残すと、同じuidの新しいユーザーに見えるおそれがある。
 // コンテナ方式のみ（従来の方式は501）。管理者でなければ403

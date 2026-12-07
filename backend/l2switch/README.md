@@ -53,7 +53,7 @@ CCNA系の演習でよく使う機能。すべて非特権のコンテナ（GUI�
 
 | 機能 | コマンド | 実装 |
 | --- | --- | --- |
-| ログ | `show logging`、`clear logging`、`[no] logging console`。`%LINK-3-UPDOWN`、`%LINEPROTO-5-UPDOWN`、`%LINK-5-CHANGED`、`%SYS-5-CONFIG_I`、`%SPANTREE-2-BLOCK_BPDUGUARD`、`%PM-4-ERR_DISABLE`、`%EC-5-BUNDLE`、`%PORT_SECURITY-2-PSECURE_VIOLATION` | エージェントとCLIが`/run/fnl-switch/log`に追記し、CLIが入力中の行を壊さずにコンソールへ流す（readlineの`rl_forced_update_display`） |
+| ログ | `show logging`、`clear logging`、`[no] logging console`、`[no] logging host A.B.C.D`・`logging trap <レベル>`・`logging facility <名前>`（syslogサーバーへUDP 514で送る。既定はinformational・local7。2026-12-02〜、`fnl/l2switch:15`）。`%LINK-3-UPDOWN`、`%LINEPROTO-5-UPDOWN`、`%LINK-5-CHANGED`、`%SYS-5-CONFIG_I`、`%SPANTREE-2-BLOCK_BPDUGUARD`、`%PM-4-ERR_DISABLE`、`%EC-5-BUNDLE`、`%PORT_SECURITY-2-PSECURE_VIOLATION` | エージェントとCLIが`/run/fnl-switch/log`に追記し、CLIが入力中の行を壊さずにコンソールへ流す（readlineの`rl_forced_update_display`） |
 | インターフェース | `show interfaces [ethN / port-channel N / vlan N]`（状態・MAC・BW・5秒間の送受信レート・カウンタ）、`show interfaces counters`、`clear counters [ethN]`、`show ip interface brief` | `/sys/class/net/*/statistics`。BWはGUIのリンクの品質（netem）の帯域（既定100Mbps）で、STPのコストにも使う（100Mbps→19） |
 | MACテーブル | `show mac address-table [dynamic/static] [address M / interface X / vlan N] / count / aging-time`、`clear mac address-table dynamic [...]`、`mac address-table aging-time N`、`mac address-table static M vlan N interface X` | `bridge fdb`、ブリッジの`ageing_time` |
 | 管理用SVI | `interface vlan N`（→ `ip address A M`、`[no] shutdown`）、`ip default-gateway A`、`ping A [repeat N / size N]` | ブリッジ上のVLANデバイス（vlanN）。作った直後はshutdown（Ciscoと同じ）。管理ネットワーク（eth0）のデフォルトルートは消す |
@@ -117,6 +117,98 @@ VLANの意味はCiscoに合わせている：
 
 エージェント（`swcli --agent`、コンテナのメインプロセス）は1秒ごとにrunning-configと`bridge vlan show`を
 比べ、違うポートだけ設定し直す。後から追加されたポート（ethN）もbr0に参加させる。
+
+### Q-in-Q（IEEE 802.1ad、2026-11-26〜。次のタグ（`fnl/l2switch:14`）で出る）
+
+顧客のVLANタグ（802.1Q）を、さらにプロバイダのタグ（S-VLAN）で包んで運ぶ。顧客側のポートを `dot1q-tunnel` にする。
+
+```
+interface eth1                          ← 顧客側のポート
+ switchport mode dot1q-tunnel
+ switchport access vlan 100             ← S-VLAN（プロバイダのVLAN）
+interface eth2                          ← プロバイダ側のトランク（もう1台のスイッチへ）
+ switchport mode trunk
+show dot1q-tunnel                       ← トンネルのポートとS-VLANの一覧
+```
+
+- 顧客がつけた VLAN（802.1Q。何番でもよい）は、S-VLAN の中を、そのまま運ばれる。トランクの上では、外側が `0x88a8`（S-VLAN）、内側が `0x8100`（顧客のVLAN）の2重タグになる。
+- **制約（Linux のブリッジの仕様）**：VLAN のプロトコルは、ブリッジ全体で1つ。`dot1q-tunnel` のポートが**1つでもあれば**、このスイッチのブリッジ全体が 802.1ad になり、**トランクの外側のタグも `0x88a8`** になる。つまり、この機能を使うスイッチと、普通の 802.1Q のトランクでつなぐ相手（ルーターのサブインターフェースなど）とは、タグの種類が合わない。トンネルを全部やめると、802.1Q に戻る。
+- SVI（`interface vlan N`）は、ブリッジに合わせて、自動で作り直される（IP アドレスは残る）。
+- `dot1q-tunnel` のポートでは、ポートセキュリティ（`switchport port-security`）は使えない。
+- 動作確認（2026-11-26、実際のスイッチ2台と顧客のホスト2台）：顧客の VLAN 10・20 が、S-VLAN 100 の上を通る（ping 0% loss）。トランク上のフレームで、外側 `0x88a8`・VLAN 100、内側 `0x8100`・VLAN 10／20 を確認。トンネルのポートを消す／足すと、ブリッジとSVIが 802.1Q／802.1ad に切り替わる。
+- 検証の経緯：`docs/feasibility-8021x-qinq.md`
+
+### 802.1X（ポート認証。設計：`docs/dot1x-design.md`。`fnl/l2switch:14`・`fnl/l3switch:11`〜）
+
+ポートで認証を求め、認証に成功した端末のポートだけを通す。書式は Cisco に揃えている（実機で使う名前と同じ）。
+認証される側は、PC のイメージ `fnl/pc`（`wpa_supplicant`）。**RADIUS サーバーは使わない**（スイッチの中の hostapd と、ユーザーの台帳で認証する）。
+
+```
+dot1x system-auth-control                  ← 全体のスイッチ（これが無いと、ポートの設定は効かない。忘れたら警告が出る）
+dot1x user alice password secret123        ← FNL 独自：スイッチの中のユーザー台帳（PEAP 用。実機は RADIUS に問い合わせる）
+interface eth1
+ switchport access vlan 10                 ← 認証に成功したら入る VLAN
+ spanning-tree portfast                    ← 802.1X のポートには付ける（付けないと、リンクが上がってから、STP の待ち時間のあいだ通信できない）
+ dot1x port-control auto                   ← 認証を求める（force-authorized＝認証なし〔既定〕／force-unauthorized＝常に遮断）
+ dot1x guest-vlan 999                      ← 認証前に入る VLAN（任意。無ければ、認証前は何も通らない）
+ dot1x reauthentication                    ← 定期的に再認証する（端末が黙って止まったときの検知にも使う）
+ dot1x timeout reauth-period 3600          ← 再認証の間隔（秒、1〜65535。既定 3600）
+show dot1x all                             ← 全体の状態とポートごとの状態（AUTHORIZED／UNAUTHORIZED、端末の MAC）
+show dot1x interface eth1
+show dot1x ca                              ← このスイッチの認証局（CA）の証明書（PEM）。PC に貼って、サーバー証明書の検証に使う
+dot1x client-cert alice                    ← EAP-TLS 用のクライアント証明書と鍵を作って表示する（特権モードで実行）
+```
+
+**PC 側（`fnl/pc`）**：`show dot1x ca` の PEM を `/etc/ca.pem` に貼り、設定ファイルを書いて、`wpa_supplicant` を動かす。
+
+```
+# PEAP（ユーザー名とパスワード）                          # EAP-TLS（クライアント証明書。client.pem・client.key は dot1x client-cert の出力）
+ctrl_interface=/var/run/wpa_supplicant                    ctrl_interface=/var/run/wpa_supplicant
+ap_scan=0                                                  ap_scan=0
+network={                                                  network={
+ key_mgmt=IEEE8021X                                         key_mgmt=IEEE8021X
+ eap=PEAP                                                   eap=TLS
+ identity="alice"                                           identity="alice"
+ password="secret123"                                       ca_cert="/etc/ca.pem"
+ phase1="peapver=0"                                         client_cert="/etc/client.pem"
+ phase2="auth=MSCHAPV2"                                     private_key="/etc/client.key"
+ ca_cert="/etc/ca.pem"                                      eapol_flags=0
+ eapol_flags=0                                             }
+}
+wpa_supplicant -B -i eth1 -D wired -c /etc/wpa.conf        ← 認証が始まる。wpa_cli -i eth1 logoff でログオフ（logon で再認証。`ctrl_interface` の行が無いと wpa_cli がつながらない）
+```
+
+- **ポートの扱い**：認証前は guest VLAN（無ければ何も通らない）、認証後は `switchport access vlan` の VLAN。切断（ログオフ、ケーブルを抜く、端末が黙って止まる〔`dot1x reauthentication` の周期のあと、約90秒で検知〕）で、認証前に戻る。
+- `dot1x port-control auto` にできるのは、**access のポート**だけ（trunk・dot1q-tunnel・port-channel のメンバーは不可）。このポートの `switchport mode` は変えられず、**ポートセキュリティとは併用できない**。
+- 認証方式は PEAP（MSCHAPv2）と EAP-TLS。EAP-TLS は、このスイッチの CA が署名した証明書なら、誰でも通る（失効の仕組みは無い）。
+- `service password-encryption` のとき、`dot1x user` は type 7 で表示される。
+- 証明書（CA・サーバー証明書）は、最初に `dot1x system-auth-control` を入れたとき（または `show dot1x ca` を打ったとき）、スイッチの中で作る（数秒かかる）。`/etc/fnl-switch/dot1x/` に置かれ、ラボの設定の保存先に残るので、ラボを作り直しても同じ CA。
+- ログ：`%DOT1X-5-SUCCESS`・`%DOT1X-5-FAIL`・`%DOT1X-5-LOGOFF`（`show logging`）。
+- **制約**：1つのポートに認証できる端末は1台（`HostMode = SINGLE_HOST`）。`show dot1x` に、認証したユーザー名は出ない（端末の MAC は出る）。MAB（MAC での認証）、動的 VLAN、外部の RADIUS は、対象外。
+- 動作確認：swcli の単体テスト（`Dot1xCliTest`・`Dot1xAgentTest`）と、実際のスイッチ・PC・サーバーのコンテナでの通し確認（`bash tools/experiments/dot1x-e2e.sh`、17項目：認証前の guest VLAN、PEAP の成功と失敗、リンクダウン・ログオフ・応答なしの切断、EAP-TLS、全体の無効化）。
+
+#### RADIUS で認証する（`fnl/radius` ノード。2026-11-30〜）
+
+台帳（`dot1x user`）の代わりに、RADIUS サーバーのノード（`backend/radius/`）に問い合わせる。書式は Cisco に揃えている。
+
+```
+interface vlan 10                          ← RADIUS ノードと同じネットワークに、スイッチの IP（SVI）を置く（問い合わせの送信元になる）
+ ip address 10.0.0.1 255.255.255.0
+radius server RAD1
+ address ipv4 10.0.0.10 auth-port 1812 acct-port 1813    ← RADIUS ノードの IP（auth-port・acct-port は省略可）
+ key testing123                            ← 共有鍵。RADIUS ノードの `client 10.0.0.1 key testing123` と同じにする
+ exit
+aaa authentication dot1x default group radius           ← 802.1X の認証を RADIUS に任せる（消すと台帳に戻る）
+dot1x system-auth-control
+show dot1x all                             ← 「Authentication method  RADIUS (RAD1 10.0.0.10:1812)」と表示される
+```
+
+- ポートの設定（`dot1x port-control auto`・`guest-vlan` など）と、PC 側の設定（`wpa_supplicant`）は、台帳方式と同じ。違いは、PC の `ca_cert` に貼る CA が、**RADIUS ノードの CA**（RADIUS ノードで `show radius ca`）になること。ユーザーの追加は、RADIUS ノードで行う（スイッチは変えない）。
+- `show dot1x interface eth1` に、認証したユーザー名（`User = alice`）が出る（台帳方式では出ない）。失敗は `%DOT1X-5-FAIL`。
+- `radius server` に複数のサーバーを書くと、名前順に使い、応答がなければ次を試す。`aaa new-model` は**不要**（Cisco の実機では要るが、FNL では要らない）。実機の設定をそのまま貼れるように、打っても通るが、何もしない（running-config にも出ない）。`no aaa authentication dot1x default` で台帳に戻る。
+- RADIUS に問い合わせられない（ノードが止まっている、鍵やアドレスの違い）と、認証できず、ポートは未認証のまま（guest VLAN があればそこ）。スイッチから `ping 10.0.0.10` で、まず届くかを確かめる。
+- 制約：RADIUS は認証（auth）だけ。アカウンティング（acct-port）は、設定の書式だけで、使わない。動的 VLAN・MAB は、対象外。EAP-TLS は、RADIUS ノードが対応していない（PEAP のみ）。
+- 動作確認（2026-11-30）：実際のスイッチ・RADIUS ノード・PC・サーバーのコンテナで、18項目（`bash tools/experiments/dot1x-radius-e2e.sh`）：SVI 経由で届く、認証前の遮断、PEAP の成功とユーザー名の表示、ログオフ、パスワードの誤り（RADIUS 側のログも）、後から足したユーザー、RADIUS が止まったとき、台帳への切り替え。
 
 ## ビルド
 

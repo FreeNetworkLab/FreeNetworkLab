@@ -42,6 +42,8 @@ describe('parseTopologyYaml：ノードの種類の判定', () => {
     expect(kindOf(PALETTE_NODE_CONFIGS['l2-switch'].image)).toBe('l2-switch')
     expect(kindOf(PALETTE_NODE_CONFIGS['l3-switch'].image)).toBe('l3-switch')
     expect(kindOf(PALETTE_NODE_CONFIGS.pc.image)).toBe('pc')
+    expect(kindOf(PALETTE_NODE_CONFIGS.radius.image)).toBe('radius')
+    expect(kindOf(PALETTE_NODE_CONFIGS.server.image)).toBe('server')
   })
 
   it('古いタグ・古い形式のルーターとスイッチ（タグを上げてもPCにならない）', () => {
@@ -64,7 +66,7 @@ describe('parseTopologyYaml：ノードの種類の判定', () => {
     )
     expect(p.edges).toHaveLength(1)
     expect(p.edges[0].data).toEqual({ sourceIface: 'eth3', targetIface: 'eth7' })
-    expect(p.counters).toEqual({ router: 0, 'l2-switch': 0, 'l3-switch': 0, pc: 2 })
+    expect(p.counters).toEqual({ router: 0, 'l2-switch': 0, 'l3-switch': 0, pc: 2, radius: 0, server: 0 })
   })
 })
 
@@ -87,7 +89,8 @@ describe('buildTopologyContent', () => {
 
   it('スイッチに設定の保存先のbind mountが付き、PCは特権なし・NET_ADMINだけ', () => {
     expect(topo.nodes['l2-switch-1'].binds).toEqual(['switch-config/l2-switch-1:/etc/fnl-switch'])
-    expect(topo.nodes['pc-1']).toEqual({ kind: 'linux', image: 'alpine:3.20', privileged: false, 'cap-add': ['NET_ADMIN'] })
+    expect(topo.nodes['pc-1']).toEqual({ kind: 'linux', image: 'fnl/pc:3', privileged: false, 'cap-add': ['NET_ADMIN'], binds: ['pc-config/pc-1:/etc/fnl-pc'] })
+    expect(built.pcClabNames).toEqual(['pc-1'])
   })
 
   it('古いタグのルーター・スイッチは今のイメージに置き換わる', () => {
@@ -233,7 +236,9 @@ describe('buildWipeCommand（ノードを初期状態に戻す）', () => {
       `sh -c 'printf "frr version 10.2.1\\nfrr defaults traditional\\nhostname router-1\\n!\\nline vty\\n!\\n" > /etc/frr/frr.conf'`,
     )
     expect(buildWipeCommand('l2-switch', 'l2-switch-1')).toContain('rm -f /etc/fnl-switch/startup.json')
-    expect(buildWipeCommand('pc', 'pc-1')).toBeNull()
+    expect(buildWipeCommand('radius', 'radius-1')).toBe(`sh -c 'rm -f /etc/fnl-radius/startup.json /etc/fnl-radius/startup.json.tmp'`)
+    expect(buildWipeCommand('server', 'server-1')).toBe(`sh -c 'rm -f /etc/fnl-server/startup.json /etc/fnl-server/startup.json.tmp'`)
+    expect(buildWipeCommand('pc', 'pc-1')).toBe(`sh -c 'rm -f /etc/fnl-pc/wpa_supplicant*.conf /etc/fnl-pc/no-dhcp-*'`)
     expect(buildWipeCommand(undefined, 'x')).toBeNull()
   })
 
@@ -277,5 +282,74 @@ describe('L3スイッチ（2026-10-21）', () => {
   it('スイッチ側にはIPアドレスの入力を持たせない（アドレスはCLIで設定する）', () => {
     const withAddress = buildTopologyContent(l3Nodes, [edge('l3sw-1', 'eth1', 'pc-1', 'eth1', { sourceAddress: '10.0.0.1/24' })], 'lab1')
     expect(withAddress.addressTasks.every((t) => t.nodeName !== 'l3sw-1')).toBe(true)
+  })
+})
+
+describe('RADIUSサーバーのノード', () => {
+  const radiusNodes = [node('radius-1', 'radius', 10, 20), node('l2-switch-1', 'l2-switch', 200, 20)]
+  const radiusEdges: Edge[] = [
+    {
+      id: 'e1',
+      source: 'radius-1',
+      target: 'l2-switch-1',
+      data: { sourceIface: 'eth1', targetIface: 'eth1', sourceAddress: '10.0.0.10/24', sourceGateway: '10.0.0.254' },
+    },
+  ]
+  const built = buildTopologyContent(radiusNodes, radiusEdges, 'lab')
+
+  it('設定の保存先（radius-config）をbind mountし、NET_ADMINだけ・特権なし', () => {
+    expect(built.topologyContent.topology.nodes['radius-1']).toEqual({
+      kind: 'linux',
+      image: 'fnl/radius:2',
+      privileged: false,
+      'cap-add': ['NET_ADMIN'],
+      binds: ['radius-config/radius-1:/etc/fnl-radius'],
+    })
+  })
+
+  it('deploy前に保存先を用意する対象になる。PCのようなIPアドレスの自動投入はしない（rdcliで設定する）', () => {
+    expect(built.radiusClabNames).toEqual(['radius-1'])
+    expect(built.addressTasks).toEqual([])
+    expect(built.gatewayByNode.size).toBe(0)
+  })
+
+  it('YAMLを往復しても、RADIUSサーバーと分かる', () => {
+    const yaml = topologyToYaml(built.topologyContent)
+    expect(parseTopologyYaml(yaml).nodes.find((n) => n.id === 'radius-1')?.data.kind).toBe('radius')
+  })
+})
+
+describe('サーバーのノード', () => {
+  const serverNodes = [node('server-1', 'server', 10, 20), node('l2-switch-1', 'l2-switch', 200, 20)]
+  const serverEdges: Edge[] = [
+    {
+      id: 'e1',
+      source: 'server-1',
+      target: 'l2-switch-1',
+      data: { sourceIface: 'eth1', targetIface: 'eth1', sourceAddress: '10.0.0.10/24', sourceGateway: '10.0.0.254' },
+    },
+  ]
+  const built = buildTopologyContent(serverNodes, serverEdges, 'lab')
+
+  it('設定の保存先（server-config）をbind mountし、NET_ADMINだけ・特権なし', () => {
+    expect(built.topologyContent.topology.nodes['server-1']).toEqual({
+      kind: 'linux',
+      image: 'fnl/server:2',
+      privileged: false,
+      'cap-add': ['NET_ADMIN'],
+      binds: ['server-config/server-1:/etc/fnl-server'],
+    })
+  })
+
+  it('deploy前に保存先を用意する対象になる。PCのようなIPアドレスの自動投入はしない（svcliで設定する）', () => {
+    expect(built.serverClabNames).toEqual(['server-1'])
+    expect(built.radiusClabNames).toEqual([])
+    expect(built.addressTasks).toEqual([])
+    expect(built.gatewayByNode.size).toBe(0)
+  })
+
+  it('YAMLを往復しても、サーバーと分かる', () => {
+    const yaml = topologyToYaml(built.topologyContent)
+    expect(parseTopologyYaml(yaml).nodes.find((n) => n.id === 'server-1')?.data.kind).toBe('server')
   })
 })

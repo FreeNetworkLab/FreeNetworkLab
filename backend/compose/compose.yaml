@@ -1,4 +1,4 @@
-# Free-Networking-labs のコンテナ構成（設計：設計メモ（非公開））。
+# FreeNetworkLab のコンテナ構成（設計：設計メモ（非公開））。
 # 使い方：docker compose up -d だけで起動できる（.env も init.sh も要らない）。
 #   初回は、init-accounts が JWT の鍵と最初の管理者（fnladmin）を作り、パスワードをログに1回だけ出す：
 #     docker compose logs init-accounts
@@ -73,9 +73,12 @@ services:
     environment:
       FNL_REGISTRY: "${FNL_REGISTRY:-ghcr.io/freenetworklab}"
       # frontend/src/types/lab.ts のタグと合わせる（tools/check-image-tags.sh が確かめる）
-      FNL_FRR_TAG: "${FNL_FRR_TAG:-4}"
-      FNL_L2_TAG: "${FNL_L2_TAG:-13}"
-      FNL_L3_TAG: "${FNL_L3_TAG:-10}"
+      FNL_FRR_TAG: "${FNL_FRR_TAG:-5}"
+      FNL_L2_TAG: "${FNL_L2_TAG:-15}"
+      FNL_L3_TAG: "${FNL_L3_TAG:-12}"
+      FNL_PC_TAG: "${FNL_PC_TAG:-3}"
+      FNL_RADIUS_TAG: "${FNL_RADIUS_TAG:-2}"
+      FNL_SERVER_TAG: "${FNL_SERVER_TAG:-2}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     command:
@@ -92,7 +95,10 @@ services:
         get "$$FNL_REGISTRY/fnl-frr:$$FNL_FRR_TAG" "fnl/frr:$$FNL_FRR_TAG"
         get "$$FNL_REGISTRY/fnl-l2switch:$$FNL_L2_TAG" "fnl/l2switch:$$FNL_L2_TAG"
         get "$$FNL_REGISTRY/fnl-l3switch:$$FNL_L3_TAG" "fnl/l3switch:$$FNL_L3_TAG"
-        get alpine:3.20 alpine:3.20
+        get "$$FNL_REGISTRY/fnl-pc:$$FNL_PC_TAG" "fnl/pc:$$FNL_PC_TAG"
+        get "$$FNL_REGISTRY/fnl-radius:$$FNL_RADIUS_TAG" "fnl/radius:$$FNL_RADIUS_TAG"
+        get "$$FNL_REGISTRY/fnl-server:$$FNL_SERVER_TAG" "fnl/server:$$FNL_SERVER_TAG"
+        get alpine:3.20 alpine:3.20   # 以前のラボのPC（fnl/pc:1 の前は alpine:3.20 だった）
         # Wireshark の画面（無いと、最初のキャプチャが45秒の制限で失敗する）
         get ghcr.io/srl-labs/wireshark-vnc-docker:latest ghcr.io/srl-labs/wireshark-vnc-docker:latest
         if [ "$$ok" = 1 ]; then echo "ノードのイメージの用意ができました"; else echo "一部の取得に失敗しました。ネットワークを確かめて、docker compose up init-images を再実行してください" >&2; exit 1; fi

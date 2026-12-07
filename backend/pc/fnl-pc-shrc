@@ -1,0 +1,5 @@
+# PC のコンソール（sh）を開いたときに、1度だけ出す案内
+if [ -z "$FNL_PC_HINT" ]; then
+  FNL_PC_HINT=1; export FNL_PC_HINT
+  echo "FreeNetworkLab PC: every port (eth1...) gets its address by DHCP. 802.1X: see /etc/fnl-pc/wpa_supplicant.conf.example"
+fi

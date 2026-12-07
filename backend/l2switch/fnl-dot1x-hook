@@ -1,0 +1,3 @@
+#!/bin/sh
+# hostapd_cli -a から呼ばれる（引数：ポート イベント [MAC]）。swcli の dot1x_hook が、状態ファイルとログに残す
+exec /usr/local/bin/swcli --dot1x-hook "$@"

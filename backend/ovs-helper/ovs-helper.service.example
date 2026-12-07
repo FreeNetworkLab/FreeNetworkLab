@@ -9,7 +9,7 @@
 #   4. systemctl --user enable --now ovs-helper.service
 
 [Unit]
-Description=Free-Networking-labs ovs-helper (VLAN設定用の特権ヘルパー)
+Description=FreeNetworkLab ovs-helper (VLAN設定用の特権ヘルパー)
 After=network.target
 
 [Service]

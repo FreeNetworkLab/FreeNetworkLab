@@ -56,6 +56,10 @@ export const CONTAINER_CAPABILITIES: Partial<Record<PaletteNodeKind, { privilege
   'l2-switch': { privileged: false, capAdd: ['NET_ADMIN'] },
   // L3スイッチのFRR（zebra）がSYS_ADMINを要求する（無いとzebraが起動しない。ルーターと同じ）
   'l3-switch': { privileged: false, capAdd: ['NET_ADMIN', 'NET_RAW', 'SYS_ADMIN'] },
+  // RADIUSサーバー：自分のIPアドレスの設定（ip addr）にNET_ADMINが要る
+  radius: { privileged: false, capAdd: ['NET_ADMIN'] },
+  // サーバー：自分のIPアドレスの設定（ip addr）にNET_ADMINが要る
+  server: { privileged: false, capAdd: ['NET_ADMIN'] },
 }
 
 // コンテナを持つノードか。L2スイッチは2026-10-13からコンテナになったが、それ以前に作られた
@@ -150,6 +154,12 @@ export function buildTopologyContent(
   routerClabNames: string[]
   // deployより前にensureSwitchConfig()を呼ぶ対象の全L2スイッチのclabName（2026-10-14追加）
   switchClabNames: string[]
+  // deployより前にensureRadiusConfig()を呼ぶ対象のRADIUSサーバーのclabName（2026-11-30追加）
+  radiusClabNames: string[]
+  // deployより前にensureServerConfig()を呼ぶ対象のサーバーのclabName（2026-12-02追加）
+  serverClabNames: string[]
+  // deployより前にensurePcConfig()を呼ぶ対象のPCのclabName（2026-12-02追加）
+  pcClabNames: string[]
   portAnnotations: Record<string, PortAnnotation>
   switchOriginalIds: Record<string, string>
   // リンクの品質（netem）。ノード（clabName）→ I/F → 入れる値（2026-10-14追加）
@@ -201,7 +211,16 @@ export function buildTopologyContent(
             // それまではコンテナ内にあり、ラボの作り直し・削除で消えていた）。ルーターと同じく
             // 事前にディレクトリが無いとdeployが失敗するので、ensureSwitchConfig()で用意する
             [`switch-config/${clabName}:/etc/fnl-switch`]
-          : undefined
+          : data.kind === 'radius'
+            ? // RADIUSサーバーのstartup-config・証明書（CA）をホストに残す。ensureRadiusConfig()で事前に用意する
+              [`radius-config/${clabName}:/etc/fnl-radius`]
+            : data.kind === 'server'
+              ? // サーバーのstartup-config・TFTPのファイルをホストに残す。ensureServerConfig()で事前に用意する
+                [`server-config/${clabName}:/etc/fnl-server`]
+              : data.kind === 'pc'
+                ? // PCの設定（802.1Xの設定ファイル・DHCPを止める印）をホストに残す。ensurePcConfig()で事前に用意する
+                  [`pc-config/${clabName}:/etc/fnl-pc`]
+                : undefined
     nodesMap[clabName] = {
       kind: kindConfig.clabKind,
       ...(kindConfig.image ? { image: kindConfig.image } : {}),
@@ -234,7 +253,7 @@ export function buildTopologyContent(
   const neighbors = new Map<string, Set<string>>()
   const endKind = (id: string) => {
     const kind = nodeKinds.get(id)
-    return isSwitchKind(kind) ? 'switch' : kind === 'pc' ? 'pc' : kind === 'router' ? 'router' : undefined
+    return isSwitchKind(kind) ? 'switch' : kind === 'pc' || kind === 'radius' || kind === 'server' ? 'pc' : kind === 'router' ? 'router' : undefined
   }
 
   const links = edges.map((edge) => {
@@ -256,8 +275,9 @@ export function buildTopologyContent(
     // 復元されてしまう可能性があり、それを律義に毎回execで再投入すると、学生がvtyshで
     // `write memory`した設定と静かに競合してしまう（2026-10-08レビュー指摘）。
     // ルーター側は常にスキップする（PCのみ対象）
-    const sourceIsRouter = nodeKinds.get(edge.source) === 'router'
-    const targetIsRouter = nodeKinds.get(edge.target) === 'router'
+    // RADIUSサーバーも同じ（IPアドレスは、ノードのコンソール（rdcli）で設定して write memory する）
+    const sourceIsRouter = nodeKinds.get(edge.source) === 'router' || nodeKinds.get(edge.source) === 'radius' || nodeKinds.get(edge.source) === 'server'
+    const targetIsRouter = nodeKinds.get(edge.target) === 'router' || nodeKinds.get(edge.target) === 'radius' || nodeKinds.get(edge.target) === 'server'
 
     // PC側のIPv4アドレスは、L2スイッチと違ってコンテナを持つのでclab-api-serverの
     // execで直接`ip addr add`できる（ovs-helperを経由しない。2026-10-07追加）
@@ -317,6 +337,18 @@ export function buildTopologyContent(
     routerClabNames,
     switchClabNames: deviceNodes
       .filter((n) => isSwitchKind((n.data as Partial<TopoNodeData>).kind))
+      .map((n) => clabNodeNames.get(n.id))
+      .filter((name): name is string => !!name),
+    serverClabNames: deviceNodes
+      .filter((n) => (n.data as Partial<TopoNodeData>).kind === 'server')
+      .map((n) => clabNodeNames.get(n.id))
+      .filter((name): name is string => !!name),
+    pcClabNames: deviceNodes
+      .filter((n) => (n.data as Partial<TopoNodeData>).kind === 'pc')
+      .map((n) => clabNodeNames.get(n.id))
+      .filter((name): name is string => !!name),
+    radiusClabNames: deviceNodes
+      .filter((n) => (n.data as Partial<TopoNodeData>).kind === 'radius')
       .map((n) => clabNodeNames.get(n.id))
       .filter((name): name is string => !!name),
     portAnnotations,
@@ -442,5 +474,11 @@ export function buildWipeCommand(kind: PaletteNodeKind | undefined, nodeName: st
     return `sh -c 'printf "frr version 10.2.1\\nfrr defaults traditional\\nhostname ${nodeName}\\n!\\nline vty\\n!\\n" > /etc/frr/frr.conf'`
   }
   if (isSwitchKind(kind)) return `sh -c 'rm -f /etc/fnl-switch/startup.json /etc/fnl-switch/startup.json.tmp'`
+  // RADIUSサーバー：設定（startup）を消す。証明書（CA）は残す（PCに貼ったCAが、wipeで変わらないように）
+  if (kind === 'radius') return `sh -c 'rm -f /etc/fnl-radius/startup.json /etc/fnl-radius/startup.json.tmp'`
+  // サーバー：設定（startup）を消す。TFTPのファイル（/etc/fnl-server/tftp）は残す（取ったバックアップを、wipeで失わないように）
+  if (kind === 'server') return `sh -c 'rm -f /etc/fnl-server/startup.json /etc/fnl-server/startup.json.tmp'`
+  // PC：802.1Xの設定（wpa_supplicant*.conf）とDHCPを止める印（no-dhcp-*）を消す。CA証明書（ca.pem）は残す。古いイメージ（fnl/pc:2以前）でも、消すものが無いだけで失敗しない
+  if (kind === 'pc') return `sh -c 'rm -f /etc/fnl-pc/wpa_supplicant*.conf /etc/fnl-pc/no-dhcp-*'`
   return null
 }

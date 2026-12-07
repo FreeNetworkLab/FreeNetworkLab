@@ -26,6 +26,7 @@ export type IconName =
   | 'switch'
   | 'l3switch'
   | 'pc'
+  | 'server'
   | 'label'
   | 'area'
   | 'users'
@@ -167,6 +168,14 @@ const STROKE: Record<Exclude<IconName, 'play' | 'stop'>, ReactNode> = {
     <>
       <rect x="3" y="4" width="18" height="12" rx="2" />
       <path d="M8 20h8M12 16v4" />
+    </>
+  ),
+  // サーバー：2段のラック
+  server: (
+    <>
+      <rect x="4" y="3" width="16" height="7" rx="1.5" />
+      <rect x="4" y="14" width="16" height="7" rx="1.5" />
+      <path d="M8 6.5h.01M8 17.5h.01" />
     </>
   ),
   // ラベル：タグ

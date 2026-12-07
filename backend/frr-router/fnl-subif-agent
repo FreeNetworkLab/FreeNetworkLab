@@ -51,6 +51,8 @@ while :; do
       lldpcli configure system ip management pattern '!eth0,eth*' >/dev/null 2>&1
       lldp_name=$host
     fi
+    # ログの送り先の設定（log file …/syslog@A.B.C.D.log・log facility）を、fnl-syslog-fwd に渡す（2026-12-02）
+    printf '%s\n' "$conf" | grep -E '^log (file|facility) ' > /run/fnl-log.conf.tmp && mv /run/fnl-log.conf.tmp /run/fnl-log.conf
     want=$(printf '%s\n' "$conf" | sed -n 's/^interface \(eth[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
     for name in $want; do
       parent=${name%.*}

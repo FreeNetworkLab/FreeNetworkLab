@@ -246,6 +246,8 @@ def iface_index(name):
 
 def desired_vlans(p):
     """ポートの (vid, pvid/untagged) の集合"""
+    if p['mode'] == 'blocked':  # 802.1X で、認証前（guest VLAN なし）・force-unauthorized
+        return set()
     if p['mode'] == 'trunk':
         allowed = ALL_VLANS if p['allowed'] == 'all' else p['allowed']
         return {(v, v == p['native']) for v in allowed}
@@ -425,6 +427,94 @@ def read_log_lines():
         except OSError:
             pass
     return lines
+
+
+# ---- syslogサーバーへの送信（logging host、2026-12-02〜） ----
+SYSLOG_FACILITIES = ['kern', 'user', 'mail', 'daemon', 'auth', 'syslog', 'lpr', 'news', 'uucp', 'cron', 'authpriv',
+                     'ftp', 'ntp', 'security', 'console', 'solaris-cron', 'local0', 'local1', 'local2', 'local3',
+                     'local4', 'local5', 'local6', 'local7']
+SYSLOG_LEVELS = ['emergencies', 'alerts', 'critical', 'errors', 'warnings', 'notifications', 'informational', 'debugging']
+TRAP_DEFAULT = 6   # Ciscoのlogging trapの既定：informational
+FACILITY_DEFAULT = 'local7'
+SYSLOG_PORT = 514
+
+
+def parse_level(text):
+    """`errors`・`3` → 3（不正ならNone）。Ciscoの短い名前（error・warning・notice）も受け付ける"""
+    t = text.lower()
+    if t.isdigit():
+        return int(t) if int(t) <= 7 else None
+    short = {'error': 3, 'warning': 4, 'notice': 5, 'info': 6, 'debug': 7, 'alert': 1, 'emergency': 0}
+    if t in short:
+        return short[t]
+    return SYSLOG_LEVELS.index(t) if t in SYSLOG_LEVELS else None
+
+
+def log_severity(line):
+    """`*Dec  2 12:00:00.123: %LINK-3-UPDOWN: …` の `-3-` を取り出す。%の無い行は None"""
+    m = re.search(r'%[A-Z0-9_]+-(\d)-[A-Z0-9_]+', line)
+    return int(m.group(1)) if m else None
+
+
+def syslog_packet(line, seq, facility):
+    """Ciscoの形：`<PRI>連番: *時刻: %…`（PRI＝facility×8＋severity）。送らない行は (None, severity)"""
+    sev = log_severity(line)
+    if sev is None or facility not in SYSLOG_FACILITIES:
+        return None, sev
+    return f'<{SYSLOG_FACILITIES.index(facility) * 8 + sev}>{seq}: {line}'.encode(), sev
+
+
+class LogForwarder:
+    """ログファイルに足された行を、logging hostのサーバーへUDP 514で送る（エージェントの別スレッドが0.5秒ごとに呼ぶ）"""
+
+    def __init__(self):
+        self.ino, self.pos, self.seq = None, None, 0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+
+    def run(self):
+        while True:
+            try:
+                self.tick(load(RUNNING))
+            except Exception as e:
+                print(f'log forwarder: {e}', file=sys.stderr)
+            time.sleep(0.5)
+
+    def tick(self, cfg):
+        try:
+            st = os.stat(LOG_FILE)
+        except OSError:
+            self.ino, self.pos = None, None
+            return
+        if self.pos is None:   # 起動直後は、これまでの行を送らない
+            self.ino, self.pos = st.st_ino, st.st_size
+            return
+        if st.st_ino != self.ino or st.st_size < self.pos:
+            self.ino, self.pos = st.st_ino, 0
+        if st.st_size == self.pos:
+            return
+        try:
+            with open(LOG_FILE) as f:
+                f.seek(self.pos)
+                data = f.read()
+                self.pos = f.tell()
+        except OSError:
+            return
+        lg = cfg.get('logging', {})
+        hosts = lg.get('hosts', [])
+        if not hosts:
+            return
+        trap, facility = lg.get('trap', TRAP_DEFAULT), lg.get('facility', FACILITY_DEFAULT)
+        for line in data.splitlines():
+            self.seq += 1
+            pkt, sev = syslog_packet(line, self.seq, facility)
+            if pkt is None or sev > trap:
+                continue
+            for h in hosts:
+                try:
+                    self.sock.sendto(pkt, (h, SYSLOG_PORT))
+                except OSError:
+                    pass
 
 
 def disp(name):
@@ -1039,7 +1129,12 @@ class Agent:
         self.svi_status = {}
         self.lldp = LldpAgent()
         self.psec = PsecAgent()
+        threading.Thread(target=LogForwarder().run, daemon=True).start()   # step()が重い時もあるので、別のスレッドで
+        self.dot1x = Dot1xAgent()
+        self.dot1x_was_open = False
         self.last_route_check = 0.0
+        self.bridge_proto = None  # ブリッジに設定済みのVLANのプロトコル（802.1Q／802.1ad）
+        self.svi_proto = {}       # SVIごとの、作ったときのプロトコル
 
     def run(self):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -1057,13 +1152,17 @@ class Agent:
         if not os.path.exists(f'/sys/class/net/{BRIDGE}'):
             # カーネルのSTPは使わず（stp_state 0）、mstpdの決めた状態をMSTのポート状態として入れる
             sh('ip', 'link', 'add', BRIDGE, 'type', 'bridge', 'stp_state', '0', 'vlan_filtering', '1', 'mst_enabled', '1')
+            self.bridge_proto = None
         if not is_up_flag(BRIDGE):
             sh('ip', 'link', 'set', BRIDGE, 'up')
         cfg = load(RUNNING)
         mtime = os.path.getmtime(RUNNING) if os.path.exists(RUNNING) else None
         self.sync_bonds(cfg)
         ports = bridge_ports(cfg)  # ブリッジに入るポート（channel-groupのメンバーの代わりにpoN）
-        check_vlans = mtime != self.last_mtime or ports != self.last_ports or time.time() - self.last_vlan_check > 10
+        self.sync_vlan_protocol(cfg, ports)
+        dot1x_changed = self.dot1x.tick(cfg, cfg.get('hostname') or 'switch')
+        check_vlans = (mtime != self.last_mtime or ports != self.last_ports or time.time() - self.last_vlan_check > 10
+                       or dot1x_changed)
         if check_vlans:
             self.current = current_vlans()
             self.last_vlan_check, self.last_mtime, self.last_ports = time.time(), mtime, ports
@@ -1104,8 +1203,9 @@ class Agent:
                 p = port_view(cfg, name)
                 if is_up_flag(name) == p['shutdown']:
                     sh('ip', 'link', 'set', name, 'down' if p['shutdown'] else 'up')
-            if check_vlans and self.current.get(name, set()) != desired_vlans(port_view(cfg, name)):
-                apply_port(name, port_view(cfg, name))
+            vp = dot1x_effective_view(cfg, name, port_view(cfg, name), name in self.dot1x.open)
+            if check_vlans and self.current.get(name, set()) != desired_vlans(vp):
+                apply_port(name, vp)
                 changed = True
         for name in system_ports():
             p = port_view(cfg, name)
@@ -1228,6 +1328,17 @@ class Agent:
                 done.add((mac, vlan, port))
         self.applied_static = done
 
+    def sync_vlan_protocol(self, cfg, ports):
+        """dot1q-tunnelのポートの有無で、ブリッジのVLANのプロトコルを802.1Q／802.1adに切り替える（SVIはsync_sviが作り直す）"""
+        want = bridge_vlan_protocol(cfg, ports)
+        if want == self.bridge_proto:
+            return
+        cur = link_vlan_protocol(BRIDGE)
+        if (cur or '').lower() != want.lower():
+            sh('ip', 'link', 'set', BRIDGE, 'type', 'bridge', 'vlan_protocol', want)
+        self.bridge_proto = want
+        self.last_vlan_check = 0.0
+
     def sync_svi(self, cfg):
         """interface vlan N（vlanNデバイス）とip default-gatewayを反映する"""
         want = set(svi_ids(cfg))
@@ -1236,8 +1347,15 @@ class Agent:
         for vid in want:
             dev = f'vlan{vid}'
             v = svi_view(cfg, vid)
+            proto = self.bridge_proto or '802.1Q'
+            if os.path.exists(f'/sys/class/net/{dev}'):
+                # SVIは、ブリッジと同じプロトコルでないと通信できない（Q-in-Qの切り替え時に作り直す）
+                cur = self.svi_proto.get(vid) or link_vlan_protocol(dev)
+                if (cur or '').lower() != proto.lower():
+                    sh('ip', 'link', 'del', 'dev', dev)
             if not os.path.exists(f'/sys/class/net/{dev}'):
-                sh('ip', 'link', 'add', 'link', BRIDGE, 'name', dev, 'type', 'vlan', 'id', str(vid))
+                sh('ip', 'link', 'add', 'link', BRIDGE, 'name', dev, 'type', 'vlan', 'protocol', proto, 'id', str(vid))
+                self.svi_proto[vid] = proto
             # ブリッジ自身にVLAN vidをタグ付きで通す（タグなし（PVID）だとvlanNデバイスに届かない）
             if vid not in self_vlans or vid in self_untagged:
                 sh('bridge', 'vlan', 'del', 'dev', BRIDGE, 'vid', str(vid), 'self')
@@ -1712,14 +1830,23 @@ def show_port_security_address(cfg):
 def show_logging(cfg):
     lines = read_log_lines()
     console = cfg.get('logging', {}).get('console', True)
+    lg = cfg.get('logging', {})
     head = ['Syslog logging: enabled', f'    Console logging: {"level debugging" if console else "disabled"}',
-            f'    Buffer logging:  level debugging, {len(lines)} messages logged', '', 'Log Buffer:']
+            f'    Buffer logging:  level debugging, {len(lines)} messages logged']
+    hosts = lg.get('hosts', [])
+    trap = lg.get('trap', TRAP_DEFAULT)
+    head.append(f'    Trap logging: level {SYSLOG_LEVELS[trap]}, facility {lg.get("facility", FACILITY_DEFAULT)}, '
+                f'{len(hosts)} host{"" if len(hosts) == 1 else "s"} configured')
+    head += [f'        Logging to {h}  (udp port 514)' for h in hosts]
+    head += ['', 'Log Buffer:']
     return '\n'.join(head + lines[-200:])
 
 
 def show_running(cfg):
     lines = ['Building configuration...', '', 'Current configuration:', '!', f'hostname {cfg["hostname"]}', '!']
     lines += running_auth_lines(cfg)
+    lines += running_radius_lines(cfg)
+    lines += running_dot1x_lines(cfg)
     for vid in sorted(cfg['vlans'], key=int):
         if vid == '1':
             continue
@@ -1749,7 +1876,7 @@ def show_running(cfg):
             if p['allowed'] != 'all':
                 lines.append(f' switchport trunk allowed vlan {format_vlan_list(p["allowed"])}')
         else:
-            lines.append(' switchport mode access')
+            lines.append(' switchport mode dot1q-tunnel' if p['mode'] == 'dot1q-tunnel' else ' switchport mode access')
             if p['access_vlan'] != 1:
                 lines.append(f' switchport access vlan {p["access_vlan"]}')
         if p['portfast'] is not None:
@@ -1775,6 +1902,7 @@ def show_running(cfg):
             lines.append(' switchport port-security mac-address sticky')
         for m in ps['macs']:
             lines.append(f' switchport port-security mac-address {"sticky " if m.get("sticky") else ""}{cisco_mac(m["mac"])}')
+        lines += running_dot1x_port_lines(cfg, name)
         if not p['lldp_tx']:
             lines.append(' no lldp transmit')
         if not p['lldp_rx']:
@@ -1850,6 +1978,13 @@ def running_global_lines(cfg):
         lines.append(f'mac address-table static {cisco_mac(e["mac"])} vlan {e["vlan"]} interface {e["iface"]}')
     if not cfg.get('logging', {}).get('console', True):
         lines.append('no logging console')
+    lg = cfg.get('logging', {})
+    if 'facility' in lg:
+        lines.append(f'logging facility {lg["facility"]}')
+    if 'trap' in lg:
+        lines.append(f'logging trap {SYSLOG_LEVELS[lg["trap"]]}')
+    for h in lg.get('hosts', []):
+        lines.append(f'logging host {h}')
     g = discovery_view(cfg)
     if not g['cdp']:
         lines.append('no cdp run')
@@ -2007,10 +2142,541 @@ def show_mst_configuration(cfg):
     return '\n'.join(out)
 
 
+# ---- 802.1X（ポート認証。2026-11-26〜、設計：docs/dot1x-design.md） ----
+# 設定は Cisco の書式に揃える（dot1x system-auth-control / dot1x port-control auto / dot1x guest-vlan …）。
+# ユーザーの台帳（dot1x user）だけは、FNL 独自（実機は RADIUS サーバーに問い合わせる）。
+# 認証の動作（hostapd の起動、ポートの VLAN の切り替え）はエージェント（段階3）が行う。ここは設定と表示。
+
+DOT1X_REAUTH_DEFAULT = 3600
+DOT1X_CONTROLS = ('auto', 'force-authorized', 'force-unauthorized')
+DOT1X_USER_RE = re.compile(r'^[A-Za-z0-9._@-]{1,32}$')
+DOT1X_PASSWORD_RE = re.compile(r'^[\x21\x23-\x5b\x5d-\x7e]{1,64}$')   # 空白・引用符・バックスラッシュ以外の、表示できる文字
+
+
+def dot1x_view(cfg):
+    d = cfg.get('dot1x', {})
+    return {'enabled': d.get('enabled', False), 'users': d.get('users', {})}
+
+
+# ---- RADIUS（外部の認証サーバー。2026-11-30〜）。Cisco の書式：aaa new-model / aaa authentication dot1x default group radius /
+# radius server NAME（address ipv4 … auth-port … acct-port … / key …）。台帳（dot1x user）の代わりに、RADIUS ノード（fnl/radius）に問い合わせる
+# 2026-12-01：aaa new-model は不要にした（Cisco の「謎コマンド」。実機の設定をそのまま貼っても通るように、入力は受け付けるが、何もしない）
+
+RADIUS_AUTH_PORT = 1812
+RADIUS_ACCT_PORT = 1813
+
+
+def aaa_view(cfg):
+    a = cfg.get('aaa', {})
+    return {'dot1x_radius': a.get('dot1x_radius', False)}
+
+
+def radius_servers(cfg):
+    out = {}
+    for name, v in cfg.get('radius_servers', {}).items():
+        out[name] = {'address': v.get('address'), 'auth_port': v.get('auth_port', RADIUS_AUTH_PORT),
+                     'acct_port': v.get('acct_port', RADIUS_ACCT_PORT), 'key': v.get('key')}
+    return out
+
+
+def dot1x_radius_list(cfg):
+    """802.1X の認証に使う RADIUS サーバー（aaa authentication dot1x default group radius のとき。アドレスと鍵が揃っているもの、名前順）。
+    台帳（dot1x user）を使うときは空"""
+    a = aaa_view(cfg)
+    if not a['dot1x_radius']:
+        return []
+    return [dict(v, name=n) for n, v in sorted(radius_servers(cfg).items()) if v['address'] and v['key']]
+
+
+def running_radius_lines(cfg):
+    a = aaa_view(cfg)
+    lines = []
+    if a['dot1x_radius']:
+        lines.append('aaa authentication dot1x default group radius')
+    for name, v in sorted(radius_servers(cfg).items()):
+        lines.append(f'radius server {name}')
+        if v['address']:
+            lines.append(f' address ipv4 {v["address"]} auth-port {v["auth_port"]} acct-port {v["acct_port"]}')
+        if v['key']:
+            lines.append(f' key {show_password(cfg, v["key"])}')
+        lines.append('!')
+    return lines + ['!'] if lines and lines[-1] != '!' else lines
+
+
+def dot1x_method_text(cfg):
+    servers = dot1x_radius_list(cfg)
+    if servers:
+        return 'RADIUS (' + ', '.join(f'{v["name"]} {v["address"]}:{v["auth_port"]}' for v in servers) + ')'
+    if aaa_view(cfg)['dot1x_radius']:
+        return 'RADIUS (no complete "radius server": it needs an address and a key)'
+    return 'LOCAL (dot1x user)'
+
+
+def dot1x_port_view(cfg, name):
+    d = cfg['interfaces'].get(name, {}).get('dot1x', {})
+    return {'control': d.get('control', 'force-authorized'), 'guest_vlan': d.get('guest_vlan'),
+            'reauth': d.get('reauth', False), 'reauth_period': d.get('reauth_period', DOT1X_REAUTH_DEFAULT)}
+
+
+def dot1x_auto_ports(cfg):
+    """dot1x port-control auto のポート（ブリッジに入っているもの）"""
+    return [n for n in bridge_ports(cfg) if dot1x_port_view(cfg, n)['control'] == 'auto']
+
+
+def dot1x_state_dir():
+    return os.path.join(RUN_DIR, 'dot1x-state')
+
+
+def dot1x_state_path(name):
+    return os.path.join(dot1x_state_dir(), f'{name}.json')
+
+
+def load_dot1x_state():
+    """認証済みのポート：{ポート: {'mac': …, 'user': …, 'since': …}}。hostapd のフック（fnl-dot1x-hook）が、
+    ポートごとのファイルに書く（認証に成功したら作り、切断されたら消す）"""
+    state = {}
+    try:
+        names = os.listdir(dot1x_state_dir())
+    except OSError:
+        return state
+    for fn in names:
+        if fn.endswith('.json'):
+            try:
+                with open(os.path.join(dot1x_state_dir(), fn)) as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    state[fn[:-5]] = data
+            except (OSError, ValueError):
+                pass
+    return state
+
+
+DOT1X_HELP = {'auto': 'Require authentication', 'force-authorized': 'Always authorized (no authentication; the default)',
+              'force-unauthorized': 'Always unauthorized (the port stays closed)'}
+
+DOT1X_GLOBAL_WARNING = ('% 802.1X is not enabled globally. Port settings have no effect until you enter '
+                        '"dot1x system-auth-control".')
+
+
+def show_dot1x_port(cfg, name, state):
+    v = dot1x_port_view(cfg, name)
+    st = state.get(name)
+    if v['control'] == 'force-authorized' or not dot1x_view(cfg)['enabled']:
+        status = 'AUTHORIZED'   # 認証を求めない（全体が無効なときは、ポートの設定は効かない）
+    elif v['control'] == 'force-unauthorized':
+        status = 'UNAUTHORIZED'
+    else:
+        status = 'AUTHORIZED' if st else 'UNAUTHORIZED'
+    out = [f'Dot1x Info for {disp(name)}', '-' * 35,
+           'PAE                       = AUTHENTICATOR',
+           f'PortControl               = {v["control"].upper().replace("-", "_")}',
+           'HostMode                  = SINGLE_HOST',
+           f'ReAuthentication          = {"Enabled" if v["reauth"] else "Disabled"}',
+           f'ReAuthPeriod              = {v["reauth_period"]}',
+           f'GuestVlan                 = {v["guest_vlan"] if v["guest_vlan"] else "none"}',
+           f'Port Status               = {status}']
+    if v['control'] == 'auto' and dot1x_view(cfg)['enabled'] and st:
+        out.append(f'Supplicant MAC            = {cisco_mac(st["mac"]) if st.get("mac") else "unknown"}')
+        if st.get('user'):
+            out.append(f'User                      = {st["user"]}')
+    if v['control'] == 'auto' and dot1x_view(cfg)['enabled'] and not st:
+        why = dot1x_last_failure(cfg, name)
+        if why:
+            out.append(f'Last failure              = {why}')
+    return '\n'.join(out)
+
+
+def show_dot1x_all(cfg):
+    d = dot1x_view(cfg)
+    out = []
+    ports = [n for n in all_ports(cfg) if dot1x_port_view(cfg, n)['control'] != 'force-authorized']
+    if not d['enabled'] and ports:
+        out += [DOT1X_GLOBAL_WARNING, '']
+    out += [f'Sysauthcontrol              {"Enabled" if d["enabled"] else "Disabled"}', 'Dot1x Protocol Version      3',
+            f'Authentication method      {dot1x_method_text(cfg)}']
+    if not ports:
+        out += ['', 'No interfaces are configured for 802.1X (use "dot1x port-control auto" on an access port)']
+    state = load_dot1x_state()
+    for n in ports:
+        out += ['', show_dot1x_port(cfg, n, state)]
+    return '\n'.join(out)
+
+
+def show_dot1x_interface(cfg, name):
+    out = [] if dot1x_view(cfg)['enabled'] or dot1x_port_view(cfg, name)['control'] == 'force-authorized' else [DOT1X_GLOBAL_WARNING, '']
+    return '\n'.join(out + [show_dot1x_port(cfg, name, load_dot1x_state())])
+
+
+def running_dot1x_lines(cfg):
+    d = dot1x_view(cfg)
+    lines = ['dot1x system-auth-control'] if d['enabled'] else []
+    lines += [f'dot1x user {n} password {show_password(cfg, pw)}' for n, pw in sorted(d['users'].items())]
+    return lines + ['!'] if lines else []
+
+
+def running_dot1x_port_lines(cfg, name):
+    """インターフェースの下の dot1x の行（既定の値は出さない）"""
+    v = dot1x_port_view(cfg, name)
+    lines = []
+    if v['control'] != 'force-authorized':
+        lines.append(f' dot1x port-control {v["control"]}')
+    if v['guest_vlan']:
+        lines.append(f' dot1x guest-vlan {v["guest_vlan"]}')
+    if v['reauth']:
+        lines.append(' dot1x reauthentication')
+    if v['reauth_period'] != DOT1X_REAUTH_DEFAULT:
+        lines.append(f' dot1x timeout reauth-period {v["reauth_period"]}')
+    return lines
+
+
+def dot1x_effective_view(cfg, name, p, authorized):
+    """802.1X が動いているポートの、いま通す VLAN。認証済み＝access の VLAN、認証前＝guest VLAN（無ければ何も通さない）。
+    802.1X が動いていないポート（全体が無効、port-control が force-authorized）は、そのまま"""
+    if not dot1x_view(cfg)['enabled']:
+        return p
+    control = dot1x_port_view(cfg, name)['control']
+    if control == 'force-authorized' or (control == 'auto' and authorized):
+        return p
+    guest = dot1x_port_view(cfg, name)['guest_vlan'] if control == 'auto' else None
+    q = dict(p)
+    if guest:
+        q.update(mode='access', access_vlan=guest)
+    else:
+        q['mode'] = 'blocked'
+    return q
+
+
+HOSTAPD = 'hostapd'
+HOSTAPD_CLI = 'hostapd_cli'
+DOT1X_HOOK = '/usr/local/bin/fnl-dot1x-hook'
+
+
+def dot1x_pki_dir():
+    return os.path.join(STARTUP_DIR, 'dot1x')   # ホストの switch-config/<ノード> に残る（ラボを作り直しても、同じ CA）
+
+
+def dot1x_run_dir():
+    return os.path.join(RUN_DIR, 'dot1x')
+
+
+# ---- 認証に失敗した理由（2026-12-02〜）。hostapd のログ・フックのイベントから、考えられる理由を出す ----
+FAIL_RADIUS_REJECT = ('Rejected by the RADIUS server (wrong user name or password, or the user is not defined there; '
+                      'see "show radius log" on the RADIUS node)')
+FAIL_LOCAL_REJECT = ('Rejected (the user is not in "dot1x user", the password differs from the one on the PC, '
+                     'or the PC does not trust the CA: see "show dot1x ca")')
+FAIL_NO_RESPONSE = 'No response from the RADIUS server {addr} (is the node running, and does "ping" reach it from the switch?)'
+FAIL_UNREACHABLE = 'The RADIUS server {addr} is unreachable from the switch (no route: check the SVI / ip default-gateway)'
+
+
+def dot1x_fail_path(name):
+    return os.path.join(dot1x_state_dir(), f'{name}.fail')
+
+
+def dot1x_last_failure(cfg, name, now=None):
+    """そのポートの、いちばん新しい認証の失敗の理由（無ければ None）。
+    拒否された：フックが書いた記録。応答が無い：hostapd のログで、認証の開始のあとに成功も失敗も無く、5秒以上たっている"""
+    now = time.time() if now is None else now
+    pending = None
+    log = os.path.join(dot1x_run_dir(), f'{name}.log')
+    try:
+        with open(log, errors='replace') as f:
+            lines = f.read().splitlines()[-400:]
+        age = now - os.path.getmtime(log)
+    except OSError:
+        lines, age = [], 0
+    last_start = max((i for i, ln in enumerate(lines) if 'CTRL-EVENT-EAP-STARTED' in ln), default=-1)
+    done = any(('EAP-SUCCESS' in ln or 'EAP-FAILURE' in ln or 'AP-STA-CONNECTED' in ln) for ln in lines[last_start + 1:])
+    servers = dot1x_radius_list(cfg)
+    if last_start >= 0 and not done and age > 5 and servers:
+        addr = f'{servers[0]["address"]}:{servers[0]["auth_port"]}'
+        unreachable = any('Network unreachable' in ln for ln in lines[last_start:])   # 開始より前の行（起動時の古いもの）は見ない
+        pending = (FAIL_UNREACHABLE if unreachable else FAIL_NO_RESPONSE).format(addr=addr)
+    rec = read_json(dot1x_fail_path(name), None)
+    if pending:
+        # 拒否の記録より、あとの出来事（応答が無い）を優先する。記録の時刻より、ログの更新が新しい時だけ
+        if not rec or os.path.exists(log) and os.path.getmtime(log) > rec.get('time', 0) + 1:
+            return pending
+    if rec and rec.get('reason'):
+        return rec['reason']
+    return pending
+
+
+def dot1x_pki_files():
+    d = dot1x_pki_dir()
+    return {k: os.path.join(d, k) for k in ('ca.pem', 'ca.key', 'server.pem', 'server.key')}
+
+
+def _openssl(*args):
+    return sh('openssl', *args, timeout=60).returncode == 0
+
+
+def _sign(csr, out, ext_text, days):
+    """CA で署名する（extfile に、用途などを書く）"""
+    f = dot1x_pki_files()
+    ext = out + '.ext'
+    with open(ext, 'w') as fh:
+        fh.write(ext_text)
+    try:
+        return _openssl('x509', '-req', '-in', csr, '-CA', f['ca.pem'], '-CAkey', f['ca.key'], '-CAcreateserial',
+                        '-out', out, '-days', str(days), '-extfile', ext)
+    finally:
+        for path in (ext, f['ca.pem'][:-4] + '.srl'):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def ensure_dot1x_pki(hostname):
+    """認証局（CA）とサーバー証明書を、無ければ作る。成功すれば True"""
+    f = dot1x_pki_files()
+    if all(os.path.exists(x) for x in f.values()):
+        return True
+    d = dot1x_pki_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, 0o700)
+    except OSError:
+        return False
+    csr = os.path.join(d, 'server.csr')
+    ok = (_openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', f['ca.key'], '-out', f['ca.pem'],
+                   '-days', '3650', '-subj', f'/CN=FNL 802.1X CA ({hostname})')
+          and _openssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', f['server.key'], '-out', csr, '-subj', f'/CN={hostname}')
+          and _sign(csr, f['server.pem'], f'extendedKeyUsage=serverAuth\nsubjectAltName=DNS:{hostname}\n', 3650))
+    try:
+        os.remove(csr)
+    except OSError:
+        pass
+    if not ok:
+        for x in f.values():  # 作りかけは残さない（次に、最初から作り直す）
+            try:
+                os.remove(x)
+            except OSError:
+                pass
+        return False
+    for x in (f['ca.key'], f['server.key']):
+        os.chmod(x, 0o600)
+    return True
+
+
+def issue_dot1x_client_cert(name, hostname):
+    """EAP-TLS 用のクライアント証明書と鍵を作る。(証明書のPEM, 鍵のPEM) か None"""
+    if not ensure_dot1x_pki(hostname):
+        return None
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=dot1x_pki_dir()) as tmp:
+        key, csr, crt = (os.path.join(tmp, x) for x in ('c.key', 'c.csr', 'c.pem'))
+        if not (_openssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', csr, '-subj', f'/CN={name}')
+                and _sign(csr, crt, 'extendedKeyUsage=clientAuth\n', 825)):
+            return None
+        with open(crt) as a, open(key) as b:
+            return a.read(), b.read()
+
+
+def dot1x_eap_user_text(cfg):
+    """hostapd の eap_user ファイル：PEAP（MSCHAPv2）は、台帳のユーザー。EAP-TLS は、CA が署名した証明書なら誰でも"""
+    users = dot1x_view(cfg)['users']
+    # 方式は、1行にまとめる（別の行に分けると、hostapd は、最初に一致した行の方式しか許さず、EAP-TLS が拒否される）
+    lines = ['* PEAP,TLS' if users else '* TLS']
+    lines += [f'"{n}" MSCHAPV2 "{pw}" [2]' for n, pw in sorted(users.items())]
+    return '\n'.join(lines) + '\n'
+
+
+def dot1x_hostapd_conf(cfg, name):
+    v = dot1x_port_view(cfg, name)
+    head = [f'interface={name}', 'driver=wired', 'ieee8021x=1', f'eap_reauth_period={v["reauth_period"] if v["reauth"] else 0}']
+    tail = [f'ctrl_interface={os.path.join(dot1x_run_dir(), "ctrl")}', '']
+    servers = dot1x_radius_list(cfg)
+    if servers:   # 外部の RADIUS に問い合わせる（hostapd は、先頭のサーバーから使い、応答がなければ次へ）
+        mid = ['eap_server=0', f'nas_identifier={cfg["hostname"]}']
+        for sv in servers:
+            mid += [f'auth_server_addr={sv["address"]}', f'auth_server_port={sv["auth_port"]}', f'auth_server_shared_secret={sv["key"]}']
+        return '\n'.join(head + mid + tail)
+    f = dot1x_pki_files()
+    return '\n'.join(head + [
+        'eap_server=1', f'eap_user_file={os.path.join(dot1x_run_dir(), "eap_user")}',
+        f'server_cert={f["server.pem"]}', f'private_key={f["server.key"]}', f'ca_cert={f["ca.pem"]}'] + tail)
+
+
+def dot1x_session_user(name, mac):
+    """認証したユーザー名（hostapd の dot1xAuthSessionUserName）。RADIUS のときは取れる。取れなければ None"""
+    try:
+        out = sh(HOSTAPD_CLI, '-i', name, '-p', os.path.join(dot1x_run_dir(), 'ctrl'), 'sta', mac, timeout=3).stdout
+    except OSError:
+        return None
+    m = re.search(r'^dot1xAuthSessionUserName=(\S+)', out or '', re.M)
+    return m.group(1) if m else None
+
+
+def dot1x_hook(args):
+    """hostapd_cli -a から呼ばれる（fnl-dot1x-hook）：認証の成功・失敗・切断を、状態ファイルとログに残す"""
+    if len(args) < 2 or not re.match(r'^eth\d+$', args[0]):
+        return
+    name, event = args[0], args[1]
+    mac = parse_mac(args[2]) if len(args) > 2 else None
+    path = dot1x_state_path(name)
+    if event == 'AP-STA-CONNECTED' and mac:
+        os.makedirs(dot1x_state_dir(), exist_ok=True)
+        with open(path + '.tmp', 'w') as f:
+            json.dump({'mac': mac, 'user': dot1x_session_user(name, mac), 'since': time.time()}, f)
+        os.replace(path + '.tmp', path)
+        try:
+            os.remove(dot1x_fail_path(name))
+        except OSError:
+            pass
+        log_event(f'%DOT1X-5-SUCCESS: Authentication successful for client ({cisco_mac(mac)}) on Interface {name}')
+    elif event == 'AP-STA-DISCONNECTED':
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        log_event(f'%DOT1X-5-LOGOFF: Client{f" ({cisco_mac(mac)})" if mac else ""} disconnected from Interface {name}')
+    elif event in ('CTRL-EVENT-EAP-FAILURE', 'CTRL-EVENT-EAP-FAILURE2') and mac:   # 末尾に 2 が付くのは、RADIUS に問い合わせたとき
+        radius = event.endswith('2')
+        reason = FAIL_RADIUS_REJECT if radius else FAIL_LOCAL_REJECT
+        os.makedirs(dot1x_state_dir(), exist_ok=True)
+        with open(dot1x_fail_path(name) + '.tmp', 'w') as f:
+            json.dump({'mac': mac, 'reason': reason, 'time': time.time()}, f)
+        os.replace(dot1x_fail_path(name) + '.tmp', dot1x_fail_path(name))
+        log_event(f'%DOT1X-5-FAIL: Authentication failed for client ({cisco_mac(mac)}) on Interface {name}'
+                  f' (reason: {"rejected by RADIUS server" if radius else "rejected by local user list"})')
+
+
+class Dot1xAgent:
+    """802.1X（認証する側）。port-control auto のポートごとに hostapd を1つ動かす。
+    認証の成功・切断は、フック（dot1x_hook）が状態ファイルに残す。ポートの VLAN は、その状態を見て Agent が決める
+    （dot1x_effective_view）。hostapd は、リンクダウンを見ないので、ここで見て、端末を切断する"""
+
+    def __init__(self):
+        self.procs = {}      # ポート → {'sig': 設定の指紋, 'hostapd': Popen, 'cli': Popen}
+        self.carrier = {}    # ポート → 前回のリンク
+        self.open = set()    # 認証済みのポート
+        self.pki_failed = False
+
+    def wanted(self, cfg):
+        if not dot1x_view(cfg)['enabled']:
+            return []
+        return [n for n in dot1x_auto_ports(cfg) if not port_view(cfg, n)['shutdown'] and os.path.exists(f'/sys/class/net/{n}')]
+
+    def stop(self, name):
+        pr = self.procs.pop(name, None)
+        for key in ('cli', 'hostapd'):
+            if pr and pr.get(key):
+                try:
+                    pr[key].terminate()
+                    pr[key].wait(timeout=3)
+                except Exception:
+                    try:
+                        pr[key].kill()
+                    except Exception:
+                        pass
+        if pr and pr.get('log'):
+            pr['log'].close()
+        try:
+            os.remove(dot1x_state_path(name))
+        except OSError:
+            pass
+        self.carrier.pop(name, None)
+
+    def start(self, cfg, name, sig):
+        run = dot1x_run_dir()
+        os.makedirs(os.path.join(run, 'ctrl'), exist_ok=True)
+        conf = os.path.join(run, f'{name}.conf')
+        with open(conf, 'w') as f:
+            f.write(dot1x_hostapd_conf(cfg, name))
+        try:
+            os.remove(dot1x_state_path(name))   # 作り直したら、認証は、最初から
+        except OSError:
+            pass
+        log = open(os.path.join(run, f'{name}.log'), 'w')
+        hostapd = subprocess.Popen([HOSTAPD, conf], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        # hostapd_cli は、hostapd が制御用のソケットを作ってから起動する（先に起動すると、つなげず、すぐ終わる）。start_cli が行う
+        self.procs[name] = {'sig': sig, 'hostapd': hostapd, 'cli': None, 'log': log}
+        self.carrier[name] = carrier(name)
+
+    def start_cli(self, name):
+        pr = self.procs[name]
+        run = dot1x_run_dir()
+        if os.path.exists(os.path.join(run, 'ctrl', name)):
+            pr['cli'] = subprocess.Popen([HOSTAPD_CLI, '-i', name, '-p', os.path.join(run, 'ctrl'), '-a', DOT1X_HOOK],
+                                         stdout=pr['log'], stderr=subprocess.STDOUT, start_new_session=True)
+
+    def deauthenticate(self, name, mac):
+        sh(HOSTAPD_CLI, '-i', name, '-p', os.path.join(dot1x_run_dir(), 'ctrl'), 'deauthenticate', mac, timeout=5)
+
+    def tick(self, cfg, hostname='switch'):
+        """毎秒。認証済みのポートの集合が変わったら True（VLAN を入れ直す）"""
+        want = self.wanted(cfg)
+        for name in [n for n in self.procs if n not in want]:
+            self.stop(name)
+        radius = bool(dot1x_radius_list(cfg))   # RADIUS に問い合わせるときは、スイッチの証明書は要らない
+        if want and not radius and not self.pki_failed and not ensure_dot1x_pki(hostname):
+            self.pki_failed = True
+            log_event('%DOT1X-3-PKI: Could not create the 802.1X certificates (openssl failed). Ports stay unauthorized.')
+        if want and (radius or not self.pki_failed):
+            run = dot1x_run_dir()
+            os.makedirs(run, exist_ok=True)
+            eap = dot1x_eap_user_text(cfg)
+            with open(os.path.join(run, 'eap_user'), 'w') as f:
+                f.write(eap)
+            for name in want:
+                sig = (dot1x_hostapd_conf(cfg, name), eap)
+                pr = self.procs.get(name)
+                if pr and (pr['sig'] != sig or pr['hostapd'].poll() is not None):
+                    self.stop(name)
+                    pr = None
+                if not pr:
+                    self.start(cfg, name, sig)
+                    continue
+                if pr['cli'] is None or pr['cli'].poll() is not None:
+                    self.start_cli(name)   # ソケットができるまでは、次の tick で、もう一度
+                now = carrier(name)
+                if self.carrier.get(name) and not now:   # ケーブルが抜かれた：端末を切断し、未認証に戻す
+                    st = load_dot1x_state().get(name)
+                    if st and st.get('mac'):
+                        self.deauthenticate(name, st['mac'])
+                    try:
+                        os.remove(dot1x_state_path(name))
+                    except OSError:
+                        pass
+                self.carrier[name] = now
+        else:
+            for name in list(self.procs):
+                self.stop(name)
+        opened = set(load_dot1x_state()) & set(want)
+        changed = opened != self.open
+        self.open = opened
+        return changed
+
+
+def bridge_vlan_protocol(cfg, ports):
+    """ブリッジのVLANのプロトコル。dot1q-tunnelのポートが1つでもあれば802.1ad（Q-in-Q。2026-11-26〜）。
+    Linuxのブリッジは、プロトコルがブリッジ全体で1つなので、トランクの外側のタグも0x88a8（S-tag）になる"""
+    return '802.1ad' if any(port_view(cfg, n)['mode'] == 'dot1q-tunnel' for n in ports) else '802.1Q'
+
+
+def link_vlan_protocol(dev):
+    """デバイス（ブリッジ・VLANデバイス）が使っているVLANのプロトコル。取れなければNone"""
+    try:
+        info = json.loads(sh('ip', '-j', '-d', 'link', 'show', 'dev', dev).stdout or '[]')[0]['linkinfo']['info_data']
+        return info.get('vlan_protocol') or info.get('protocol')
+    except (ValueError, KeyError, IndexError):
+        return None
+
+
+def show_dot1q_tunnel(cfg):
+    ports = [n for n in bridge_ports(cfg) if port_view(cfg, n)['mode'] == 'dot1q-tunnel']
+    if not ports:
+        return 'No dot1q-tunnel interfaces'
+    out = ['dot1q-tunnel mode LAN Port(s)', '-----------------------------']
+    out += [f'{disp(n)}  (S-VLAN {port_view(cfg, n)["access_vlan"]})' for n in ports]
+    return '\n'.join(out)
+
+
 def show_vlan_brief(cfg):
     out = [f'{"VLAN":<5}{"Name":<33}{"Status":<10}Ports', '---- ' + '-' * 32 + ' --------- ' + '-' * 30]
     for vid in sorted(cfg['vlans'], key=int):
-        ports = [disp(n) for n in bridge_ports(cfg) if port_view(cfg, n)['mode'] == 'access' and port_view(cfg, n)['access_vlan'] == int(vid)]
+        ports = [disp(n) for n in bridge_ports(cfg) if port_view(cfg, n)['mode'] in ('access', 'dot1q-tunnel') and port_view(cfg, n)['access_vlan'] == int(vid)]
         out.append(f'{vid:<5}{cfg["vlans"][vid]:<33}{"active":<10}{", ".join(ports)}')
     return '\n'.join(out)
 
@@ -2109,6 +2775,8 @@ ARG_CHECK = {
     '<iface>': lambda t: norm_iface(t) is not None,
     '<ifaces>': lambda t: norm_iface_range(t) is not None,
     '<word>': lambda t: True,
+    '<loglevel>': lambda t: parse_level(t) is not None,
+    '<facility>': lambda t: t.lower() in SYSLOG_FACILITIES,
     '<rmaction>': lambda t: t.lower() in ('permit', 'deny'),
     '<line>': lambda t: True,
     '<bridge-prio>': lambda t: t.isdigit() and int(t) <= 61440 and int(t) % 4096 == 0,
@@ -2124,12 +2792,14 @@ ARG_CHECK = {
     '<ip>': is_ipv4,
     '<mask>': lambda t: mask_to_prefix(t) is not None,
     '<count>': lambda t: t.isdigit() and 1 <= int(t) <= 2147483647,
+    '<port>': lambda t: t.isdigit() and 1 <= int(t) <= 65535,
     '<size>': lambda t: t.isdigit() and 36 <= int(t) <= 18024,
     '<pw>': lambda t: True,
     '<line0>': lambda t: t == '0',
     '<group>': lambda t: t.isdigit() and 1 <= int(t) <= 64,
     '<psmax>': lambda t: t.isdigit() and 1 <= int(t) <= 8192,
     '<aging>': lambda t: t.isdigit() and 10 <= int(t) <= 1000000,
+    '<reauth>': lambda t: t.isdigit() and 1 <= int(t) <= 65535,
 }
 ARG_HELP = {
     '<vlan>': ('<1-4094>', 'VLAN ID'),
@@ -2137,6 +2807,8 @@ ARG_HELP = {
     '<iface>': ('ethN', 'Interface (e.g. eth1)'),
     '<ifaces>': ('WORD', 'Interface range (e.g. eth1-3,eth5)'),
     '<word>': ('WORD', ''),
+    '<loglevel>': ('<0-7>', 'Logging severity level (emergencies … debugging)'),
+    '<facility>': ('WORD', 'Facility parameter for syslog messages (kern … local7)'),
     '<rmaction>': ('permit|deny', 'Route map denies or permits set operations'),
     '<line>': ('LINE', ''),
     '<bridge-prio>': ('<0-61440>', 'bridge priority in increments of 4096'),
@@ -2152,14 +2824,20 @@ ARG_HELP = {
     '<ip>': ('A.B.C.D', 'IP address'),
     '<mask>': ('A.B.C.D', 'IP subnet mask'),
     '<count>': ('<1-2147483647>', 'Number of pings'),
+    '<port>': ('<1-65535>', 'UDP port number'),
     '<size>': ('<36-18024>', 'Datagram size'),
     '<pw>': ('LINE', 'The password'),
     '<line0>': ('<0-0>', 'First Line number'),
     '<group>': ('<1-64>', 'Channel group number'),
     '<psmax>': ('<1-8192>', 'Maximum addresses'),
     '<aging>': ('<10-1000000>', 'Aging time in seconds'),
+    '<reauth>': ('<1-65535>', 'Seconds between re-authentications'),
 }
 KEYWORD_HELP = {
+    'aaa': 'Authentication, Authorization and Accounting', 'radius': 'RADIUS server configuration', 'server': 'Server',
+    'ipv4': 'IPv4 address', 'key': 'The RADIUS shared secret', 'auth-port': 'UDP port for RADIUS authentication server (default is 1812)',
+    'acct-port': 'UDP port for RADIUS accounting server (default is 1813)', 'group': 'Use Server-group', 'new-model': 'Accepted for compatibility (not needed in FNL)',
+    'authentication': 'Authentication configurations parameters',
     'configure': 'Enter configuration mode', 'terminal': 'Configure from the terminal',
     'copy': 'Copy from one file to another', 'show': 'Show running system information',
     'write': 'Write running configuration to memory', 'memory': 'Write to NV memory',
@@ -2168,6 +2846,14 @@ KEYWORD_HELP = {
     'vlan': 'VLAN commands', 'interface': 'Select an interface to configure', 'range': 'Interface range command',
     'switchport': 'Set switching mode characteristics', 'mode': 'Set trunking mode of the interface',
     'access': 'Set access mode characteristics of the interface', 'trunk': 'Set trunking characteristics of the interface',
+    'dot1q-tunnel': 'Set trunking mode to TUNNEL unconditionally (802.1ad Q-in-Q)',
+    'user': 'Local 802.1X user (FNL: replaces the RADIUS server)', 'timeout': 'Set 802.1X timers',
+    'client-cert': 'Issue a client certificate for EAP-TLS (FNL)',
+    'dot1x': 'IEEE 802.1X port-based authentication', 'system-auth-control': 'Enable 802.1X on this switch (required for the port settings to work)',
+    'port-control': 'Set the port authorization state',
+    'force-authorized': 'Always authorized, no authentication (default)', 'force-unauthorized': 'Always unauthorized, the port stays closed',
+    'guest-vlan': 'VLAN used before authentication (the port is in this VLAN until a supplicant logs in)',
+    'reauthentication': 'Re-authenticate the supplicant periodically', 'reauth-period': 'Seconds between re-authentications (default 3600)',
     'allowed': 'Set allowed VLAN characteristics when interface is in trunking mode',
     'native': 'Set trunking native characteristics when interface is in trunking mode',
     'no': 'Negate a command or set its defaults', 'do': 'To run exec commands in config mode',
@@ -2268,7 +2954,7 @@ def walk(root, tokens):
     return node, args
 
 
-SUB_MODES = ('interface', 'vlan', 'mst', 'svi', 'line', 'router', 'route-map', 'acl-std', 'acl-ext')  # router＝router ospf等（プラグイン l3.py、FRRに渡す）
+SUB_MODES = ('interface', 'vlan', 'mst', 'svi', 'line', 'router', 'route-map', 'acl-std', 'acl-ext', 'radius-server')  # router＝router ospf等（プラグイン l3.py、FRRに渡す）
 
 
 def filter_output(lines, kind, pattern):
@@ -2305,6 +2991,7 @@ class Cli:
         self.mode = 'exec'
         self.waiting_input = False
         self.ifaces = []  # interfaceモードの対象
+        self.radius_name = None  # radius-serverモードの対象
         self.vlan = None  # vlanモードの対象
         self.svi = None  # interface vlan N のN
         self.trees = {mode: build_tree(entries) for mode, entries in self.build_grammar().items()}
@@ -2323,6 +3010,10 @@ class Cli:
             (['show', 'logging'], p(show_logging), 'Show the contents of logging buffers'),
             (['show', 'ip', 'interface', 'brief'], p(show_ip_interface_brief), 'Brief summary of IP status and configuration'),
             (['show', 'etherchannel', 'summary'], p(show_etherchannel_summary), 'One-line summary per channel-group'),
+            (['show', 'dot1x'], p(show_dot1x_all), 'Show 802.1X information'),
+            (['show', 'dot1x', 'all'], p(show_dot1x_all), 'Show 802.1X information for all interfaces'),
+            (['show', 'dot1x', 'ca'], lambda a: self.do_show_dot1x_ca(), 'Show the CA certificate (PEM) that signs the server and client certificates'),
+            (['show', 'dot1x', 'interface', '<iface>'], lambda a: print(show_dot1x_interface(self.cfg(), norm_iface(a[0]))), 'Show 802.1X information for one interface'),
             (['show', 'port-security'], p(show_port_security), 'Show secure port information'),
             (['show', 'port-security', 'interface', '<iface>'], lambda a: print(show_port_security_interface(self.cfg(), norm_iface(a[0]))), 'Show secure interface'),
             (['show', 'port-security', 'address'], p(show_port_security_address), 'Show secure address'),
@@ -2336,6 +3027,7 @@ class Cli:
             (['show', 'interfaces', 'vlan', '<vlan>'], lambda a: print(show_svi_detail(self.cfg(), int(a[0]))), 'VLAN interface'),
             (['show', 'interfaces', 'status'], p(show_interfaces_status), 'Show interface line status'),
             (['show', 'interfaces', 'trunk'], p(show_interfaces_trunk), 'Show interface trunk information'),
+            (['show', 'dot1q-tunnel'], p(show_dot1q_tunnel), 'Show dot1q-tunnel (Q-in-Q) ports'),
             *self.mac_show_entries(),
             (['show', 'spanning-tree'], p(show_spanning_tree), 'Spanning tree topology'),
             (['show', 'spanning-tree', 'mst'], lambda a: print(show_spanning_tree(self.cfg(), None)), 'Multiple spanning trees'),
@@ -2356,6 +3048,7 @@ class Cli:
                 (['write'], self.do_write, 'Write running configuration to memory'),
                 (['write', 'memory'], self.do_write, 'Write to NV memory'),
                 (['copy', 'running-config', 'startup-config'], self.do_write, 'Copy to startup configuration'),
+                (['dot1x', 'client-cert', '<word>'], lambda a: self.do_dot1x_client_cert(a[0]), 'Issue a client certificate for EAP-TLS (FNL)'),
                 (['ping', '<ip>'], self.do_ping, 'Send echo messages'),
                 (['ping', '<ip>', 'repeat', '<count>'], self.do_ping, 'specify repeat count'),
                 (['ping', '<ip>', 'size', '<size>'], lambda a: self.do_ping([a[0]], size=int(a[1])), 'specify datagram size'),
@@ -2402,6 +3095,18 @@ class Cli:
             ],
             'config': common_cfg + [
                 (['hostname', '<word>'], self.do_hostname, "Set system's network name"),
+                (['dot1x', 'system-auth-control'], lambda a: self.do_dot1x_global(True), 'Enable 802.1X on this switch'),
+                (['no', 'dot1x', 'system-auth-control'], lambda a: self.do_dot1x_global(False), 'Disable 802.1X on this switch'),
+                (['dot1x', 'user', '<word>', 'password', '<pw>'], lambda a: self.do_dot1x_user(a[0], a[1]), 'Add or change a local 802.1X user (FNL: replaces the RADIUS server)'),
+                (['dot1x', 'user', '<word>', 'password', '0', '<pw>'], lambda a: self.do_dot1x_user(a[0], a[1]), 'Specifies an UNENCRYPTED password will follow'),
+                (['dot1x', 'user', '<word>', 'password', '7', '<pw>'], self.do_dot1x_user7, 'Specifies a HIDDEN password will follow'),
+                (['no', 'dot1x', 'user', '<word>'], lambda a: self.do_dot1x_user_del(a[0]), 'Delete a local 802.1X user'),
+                (['aaa', 'new-model'], lambda a: self.do_aaa_new_model(True), 'Accepted for compatibility (not needed in FNL)'),
+                (['no', 'aaa', 'new-model'], lambda a: self.do_aaa_new_model(False), 'Accepted for compatibility (not needed in FNL)'),
+                (['aaa', 'authentication', 'dot1x', 'default', 'group', 'radius'], lambda a: self.do_aaa_dot1x(True), 'Authenticate 802.1X users with the RADIUS servers'),
+                (['no', 'aaa', 'authentication', 'dot1x', 'default'], lambda a: self.do_aaa_dot1x(False), 'Go back to the local 802.1X users (dot1x user)'),
+                (['radius', 'server', '<word>'], self.do_radius_server, 'Specify a RADIUS server'),
+                (['no', 'radius', 'server', '<word>'], self.do_radius_server_del, 'Delete a RADIUS server'),
                 (['interface', 'vlan', '<vlan>'], self.do_interface_vlan, 'Catalyst Vlans'),
                 (['lldp', 'run'], lambda a: self.set_discovery(lldp=True), 'Enable LLDP'),
                 (['no', 'lldp', 'run'], lambda a: self.set_discovery(lldp=None), 'Disable LLDP'),
@@ -2429,6 +3134,12 @@ class Cli:
                 (['no', 'mac', 'address-table', 'static', '<mac>', 'vlan', '<vlan>', 'interface', '<iface>'], self.do_no_mac_static, 'Remove a static MAC address'),
                 (['logging', 'console'], lambda a: self.set_logging(console=None), 'Set console logging parameters'),
                 (['no', 'logging', 'console'], lambda a: self.set_logging(console=False), 'Disable console logging'),
+                (['logging', 'host', '<ip>'], lambda a: self.logging_host(a[0], True), 'Log to a host address (syslog server)'),
+                (['no', 'logging', 'host', '<ip>'], lambda a: self.logging_host(a[0], False), 'Stop logging to the host'),
+                (['logging', 'trap', '<loglevel>'], lambda a: self.set_logging(trap=parse_level(a[0])), 'Set syslog server logging level'),
+                (['no', 'logging', 'trap'], lambda a: self.set_logging(trap=None), 'Reset the syslog server logging level (informational)'),
+                (['logging', 'facility', '<facility>'], lambda a: self.set_logging(facility=a[0].lower()), 'Facility parameter for syslog messages'),
+                (['no', 'logging', 'facility'], lambda a: self.set_logging(facility=None), 'Reset the facility (local7)'),
                 (['interface', '<iface>'], self.do_interface, 'Select an interface to configure'),
                 (['interface', 'range', '<ifaces>'], self.do_interface_range, 'Interface range command'),
                 (['vlan', '<vlans>'], self.do_vlan, 'Vlan commands'),
@@ -2466,6 +3177,17 @@ class Cli:
                 (['spanning-tree', 'mst', 'forward-time', '<fwd>'], lambda a: self.set_stp_global(forward=int(a[0])), 'Set the forward delay'),
                 (['spanning-tree', 'mst', 'max-age', '<maxage>'], lambda a: self.set_stp_global(max_age=int(a[0])), 'Set the max age interval'),
             ],
+            'radius-server': common_cfg + [
+                (['address', 'ipv4', '<ip>'], lambda a: self.set_radius(address=a[0]), 'IPv4 address of the RADIUS server'),
+                (['address', 'ipv4', '<ip>', 'auth-port', '<port>'], lambda a: self.set_radius(address=a[0], auth_port=int(a[1])), 'UDP port for RADIUS authentication server (default is 1812)'),
+                (['address', 'ipv4', '<ip>', 'auth-port', '<port>', 'acct-port', '<port>'], lambda a: self.set_radius(address=a[0], auth_port=int(a[1]), acct_port=int(a[2])), 'UDP port for RADIUS accounting server (default is 1813)'),
+                (['address', 'ipv4', '<ip>', 'acct-port', '<port>'], lambda a: self.set_radius(address=a[0], acct_port=int(a[1])), 'UDP port for RADIUS accounting server (default is 1813)'),
+                (['no', 'address'], lambda a: self.set_radius(address=None), 'Remove the address'),
+                (['key', '<pw>'], lambda a: self.do_radius_key(a[0]), 'The RADIUS shared secret'),
+                (['key', '0', '<pw>'], lambda a: self.do_radius_key(a[0]), 'Specifies an UNENCRYPTED key will follow'),
+                (['key', '7', '<pw>'], self.do_radius_key7, 'Specifies a HIDDEN key will follow'),
+                (['no', 'key'], lambda a: self.set_radius(key=None), 'Remove the key'),
+            ],
             'mst': common_cfg + [
                 (['name', '<word>'], lambda a: self.set_mst(name=a[0]), 'Set configuration name'),
                 (['no', 'name'], lambda a: self.set_mst(name=None), 'Reset the configuration name'),
@@ -2483,7 +3205,8 @@ class Cli:
             ],
             'interface': common_cfg + [
                 (['switchport', 'mode', 'access'], lambda a: self.set_port(mode='access'), 'Set trunking mode to ACCESS unconditionally'),
-                (['switchport', 'mode', 'trunk'], lambda a: self.set_port(mode='trunk'), 'Set trunking mode to TRUNK unconditionally'),
+                (['switchport', 'mode', 'trunk'], lambda a: self.do_switchport_mode('trunk'), 'Set trunking mode to TRUNK unconditionally'),
+                (['switchport', 'mode', 'dot1q-tunnel'], lambda a: self.do_switchport_mode('dot1q-tunnel'), 'Set trunking mode to TUNNEL unconditionally (802.1ad Q-in-Q)'),
                 (['switchport', 'access', 'vlan', '<vlan>'], self.do_access_vlan, 'Set VLAN when interface is in access mode'),
                 (['switchport', 'trunk', 'allowed', 'vlan', '<vlans>'], self.do_allowed, 'Set allowed VLANs'),
                 (['switchport', 'trunk', 'allowed', 'vlan', 'add', '<vlans>'], self.do_allowed_add, 'add VLANs to the current list'),
@@ -2495,6 +3218,16 @@ class Cli:
                 (['no', 'switchport', 'access', 'vlan'], lambda a: self.set_port(access_vlan=None), 'Reset the access VLAN to 1'),
                 (['no', 'switchport', 'trunk', 'allowed', 'vlan'], lambda a: self.set_port(allowed=None), 'Allow all VLANs'),
                 (['no', 'switchport', 'trunk', 'native', 'vlan'], lambda a: self.set_port(native=None), 'Reset the native VLAN to 1'),
+                (['dot1x', 'port-control', 'auto'], lambda a: self.do_dot1x_port_control('auto'), DOT1X_HELP['auto']),
+                (['dot1x', 'port-control', 'force-authorized'], lambda a: self.do_dot1x_port_control('force-authorized'), DOT1X_HELP['force-authorized']),
+                (['dot1x', 'port-control', 'force-unauthorized'], lambda a: self.do_dot1x_port_control('force-unauthorized'), DOT1X_HELP['force-unauthorized']),
+                (['no', 'dot1x', 'port-control'], lambda a: self.do_dot1x_port_control('force-authorized'), 'Reset to force-authorized (no authentication)'),
+                (['dot1x', 'guest-vlan', '<vlan>'], lambda a: self.set_dot1x(guest_vlan=int(a[0])), 'VLAN used before authentication'),
+                (['no', 'dot1x', 'guest-vlan'], lambda a: self.set_dot1x(guest_vlan=None), 'Remove the guest VLAN (nothing passes before authentication)'),
+                (['dot1x', 'reauthentication'], lambda a: self.set_dot1x(reauth=True), 'Re-authenticate periodically'),
+                (['no', 'dot1x', 'reauthentication'], lambda a: self.set_dot1x(reauth=None), 'Do not re-authenticate'),
+                (['dot1x', 'timeout', 'reauth-period', '<reauth>'], lambda a: self.set_dot1x(reauth_period=None if int(a[0]) == DOT1X_REAUTH_DEFAULT else int(a[0])), 'Seconds between re-authentications'),
+                (['no', 'dot1x', 'timeout', 'reauth-period'], lambda a: self.set_dot1x(reauth_period=None), 'Reset the period to 3600 seconds'),
                 (['shutdown'], lambda a: self.set_port(shutdown=True), 'Shutdown the selected interface'),
                 (['no', 'shutdown'], lambda a: self.set_port(shutdown=None), 'Enable the selected interface'),
                 (['description', '<line>'], self.do_description, 'Interface specific description'),
@@ -2600,8 +3333,9 @@ class Cli:
             rows.append(('<cr>', ''))
         if not rows:
             print('% Unrecognized command')
+        width = max([18] + [len(label) + 2 for label, _ in rows])  # 名前が長いコマンド（force-unauthorized など）でも、説明とくっつかない
         for label, desc in sorted(rows, key=lambda r: (r[0].startswith('<') and r[0] != '<cr>', r[0] == '<cr>', r[0])):
-            print(f'  {label:<18}{desc}')
+            print(f'  {label:<{width}}{desc}')
 
     # ---- Tab補完 ----
     def complete(self, text, state):
@@ -2849,12 +3583,188 @@ class Cli:
         static = [e for e in mac_view(self.cfg())['static'] if not (e['mac'] == mac and e['vlan'] == vlan)]
         self.set_mac(static=static or None)
 
+    # ---- 802.1X ----
+    def do_switchport_mode(self, mode):
+        """trunk・dot1q-tunnel に変える。802.1X（port-control auto）のポートは、access のままでなければならない"""
+        cfg = self.cfg()
+        for name in self.ifaces:
+            if dot1x_port_view(cfg, name)['control'] == 'auto':
+                print(f'Command rejected: {disp(name)} uses 802.1X (dot1x port-control auto). Remove it first with "no dot1x port-control".')
+                return
+        self.set_port(mode=mode)
+
+    def do_show_dot1x_ca(self):
+        cfg = self.cfg()
+        if not ensure_dot1x_pki(cfg['hostname']):
+            print('% Could not create the 802.1X certificates (openssl failed).')
+            return
+        with open(dot1x_pki_files()['ca.pem']) as f:
+            print(f.read().rstrip())
+
+    def do_dot1x_client_cert(self, name):
+        if not DOT1X_USER_RE.match(name):
+            print('% Invalid name. Use 1-32 letters, digits, ".", "_", "@" or "-".')
+            return
+        print('% Creating a client certificate (this takes a few seconds)...')
+        res = issue_dot1x_client_cert(name, self.cfg()['hostname'])
+        if not res:
+            print('% Could not create the certificate (openssl failed).')
+            return
+        crt, key = res
+        print(f'Client certificate for "{name}", signed by this switch\'s 802.1X CA.')
+        print('Save each part on the PC (e.g. /etc/client.pem, /etc/client.key, /etc/ca.pem) and use them with EAP-TLS.')
+        print('The CA certificate is shown by "show dot1x ca".')
+        print(f'\n--- client.pem ---\n{crt.rstrip()}\n\n--- client.key (keep it secret) ---\n{key.rstrip()}')
+
+    def do_dot1x_global(self, on):
+        def fn(cfg):
+            d = cfg.setdefault('dot1x', {})
+            if on:
+                d['enabled'] = True
+            else:
+                d.pop('enabled', None)
+            if not d:
+                cfg.pop('dot1x')
+        self.modify(fn)
+
+    def set_dot1x(self, **changes):
+        def fn(cfg):
+            for name in self.ifaces:
+                d = port_cfg(cfg, name).setdefault('dot1x', {})
+                merge_changes(d, changes)
+                if not d:
+                    port_cfg(cfg, name).pop('dot1x')
+                if not port_cfg(cfg, name):
+                    cfg['interfaces'].pop(name, None)
+        self.modify(fn)
+
+    def do_dot1x_port_control(self, control):
+        cfg = self.cfg()
+        if control == 'auto':
+            for name in self.ifaces:
+                if not name.startswith('eth') or port_view(cfg, name)['mode'] != 'access':
+                    print(f'Command rejected: {disp(name)} is not an access port. (use switchport mode access)')
+                    return
+                if member_of(cfg, name):
+                    print(f'Command rejected: {disp(name)} is a member of a port-channel.')
+                    return
+                if port_view(cfg, name)['psec']['enabled']:
+                    print(f'Command rejected: {disp(name)} has port-security enabled. 802.1X and port-security cannot be used together.')
+                    return
+        self.set_dot1x(control=None if control == 'force-authorized' else control)
+        if control == 'auto' and not dot1x_view(cfg)['enabled']:
+            print(DOT1X_GLOBAL_WARNING)
+
+    def do_dot1x_user(self, name, password):
+        if not DOT1X_USER_RE.match(name):
+            print('% Invalid user name. Use 1-32 letters, digits, ".", "_", "@" or "-".')
+            return
+        if not DOT1X_PASSWORD_RE.match(password):
+            print('% Invalid password. Use 1-64 printable characters without spaces, quotes or backslashes.')
+            return
+        self.modify(lambda cfg: cfg.setdefault('dot1x', {}).setdefault('users', {}).__setitem__(name, password))
+
+    def do_dot1x_user7(self, a):
+        plain = type7_decode(a[1])
+        if plain is None:
+            print('% Invalid type 7 password.')
+            return
+        self.do_dot1x_user(a[0], plain)
+
+    # ---- RADIUS（aaa・radius server） ----
+    def do_aaa_new_model(self, on):
+        # 受け付けるだけ（実機の設定をそのまま貼れるように）。保存も表示もしない。aaa authentication は、これが無くても使える
+        if on:
+            return
+        # 古い設定（new_model を持つ）が残っていても、動きには関係しない。消すだけ
+        def fn(cfg):
+            a = cfg.get('aaa', {})
+            a.pop('new_model', None)
+            if not a:
+                cfg.pop('aaa', None)
+        self.modify(fn)
+
+    def do_aaa_dot1x(self, on):
+        def fn(cfg):
+            a = cfg.setdefault('aaa', {})
+            if on:
+                a['dot1x_radius'] = True
+            else:
+                a.pop('dot1x_radius', None)
+            if not a:
+                cfg.pop('aaa')
+        self.modify(fn)
+        if on and not dot1x_radius_list(self.cfg()):
+            print('% No complete RADIUS server yet. Configure one with "radius server NAME" (address ipv4 … / key …).')
+
+    def do_radius_server(self, a):
+        name = a[0]
+        if not DOT1X_USER_RE.match(name):
+            print('% Invalid name. Use 1-32 letters, digits, ".", "_", "@" or "-".')
+            return
+        self.radius_name = name
+        self.modify(lambda cfg: cfg.setdefault('radius_servers', {}).setdefault(name, {}))
+        self.mode = 'radius-server'
+
+    def do_radius_server_del(self, a):
+        def fn(cfg):
+            if a[0] not in cfg.get('radius_servers', {}):
+                print(f'% RADIUS server {a[0]} does not exist.')
+                return
+            cfg['radius_servers'].pop(a[0])
+            if not cfg['radius_servers']:
+                cfg.pop('radius_servers')
+        self.modify(fn)
+
+    def set_radius(self, **changes):
+        def fn(cfg):
+            sv = cfg.setdefault('radius_servers', {}).setdefault(self.radius_name, {})
+            for k, v in changes.items():
+                if v is None or (k == 'auth_port' and v == RADIUS_AUTH_PORT) or (k == 'acct_port' and v == RADIUS_ACCT_PORT):
+                    sv.pop(k, None)
+                else:
+                    sv[k] = v
+            if 'address' in changes and changes['address'] is not None:   # address ipv4 を打ち直したら、書かなかったポートは既定に戻す（Ciscoと同じ）
+                for k, default in (('auth_port', RADIUS_AUTH_PORT), ('acct_port', RADIUS_ACCT_PORT)):
+                    if k not in changes:
+                        sv.pop(k, None)
+        self.modify(fn)
+
+    def do_radius_key(self, key):
+        if not DOT1X_PASSWORD_RE.match(key):
+            print('% Invalid key. Use 1-64 printable characters without spaces, quotes or backslashes.')
+            return
+        self.set_radius(key=key)
+
+    def do_radius_key7(self, a):
+        plain = type7_decode(a[0])
+        if plain is None:
+            print('% Invalid type 7 key.')
+            return
+        self.do_radius_key(plain)
+
+    def do_dot1x_user_del(self, name):
+        def fn(cfg):
+            d = cfg.get('dot1x', {})
+            if name not in d.get('users', {}):
+                print(f'% User {name} does not exist.')
+                return
+            d['users'].pop(name)
+            if not d['users']:
+                d.pop('users')
+            if not d:
+                cfg.pop('dot1x')
+        self.modify(fn)
+
     # ---- ポートセキュリティ ----
     def psec_check(self):
         cfg = self.cfg()
         for name in self.ifaces:
             if not name.startswith('eth') or port_view(cfg, name)['mode'] != 'access':
                 print(f'Command rejected: {disp(name)} is not an access port. (use switchport mode access)')
+                return False
+            if dot1x_port_view(cfg, name)['control'] == 'auto':
+                print(f'Command rejected: {disp(name)} uses 802.1X (dot1x port-control auto). 802.1X and port-security cannot be used together.')
                 return False
         return True
 
@@ -2966,6 +3876,20 @@ class Cli:
             merge_changes(d, changes)
             if not d:
                 cfg.pop('discovery')
+        self.modify(fn)
+
+    def logging_host(self, ip, add):
+        def fn(cfg):
+            lg = cfg.setdefault('logging', {})
+            hosts = [h for h in lg.get('hosts', []) if h != ip]
+            if add:
+                hosts.append(ip)
+            if hosts:
+                lg['hosts'] = hosts
+            else:
+                lg.pop('hosts', None)
+            if not lg:
+                cfg.pop('logging')
         self.modify(fn)
 
     def set_logging(self, **changes):
@@ -3161,7 +4085,7 @@ class Cli:
         host = self.cfg()['hostname']
         return {'exec': f'{host}#', 'config': f'{host}(config)#', 'interface': f'{host}(config-if)#',
                 'vlan': f'{host}(config-vlan)#', 'mst': f'{host}(config-mst)#', 'svi': f'{host}(config-if)#',
-                'line': f'{host}(config-line)#', 'router': f'{host}(config-router)#', 'route-map': f'{host}(config-route-map)#', 'acl-std': f'{host}(config-std-nacl)#', 'acl-ext': f'{host}(config-ext-nacl)#', 'user': f'{host}>'}[self.mode]
+                'line': f'{host}(config-line)#', 'router': f'{host}(config-router)#', 'route-map': f'{host}(config-route-map)#', 'acl-std': f'{host}(config-std-nacl)#', 'acl-ext': f'{host}(config-ext-nacl)#', 'radius-server': f'{host}(config-radius-server)#', 'user': f'{host}>'}[self.mode]
 
     def execute(self, line):
         # Ciscoと同じく「show ... | include 正規表現」等で出力を絞る（include / exclude / begin / section）
@@ -3365,6 +4289,8 @@ except ImportError:
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--agent':
         agent()
+    elif len(sys.argv) > 1 and sys.argv[1] == '--dot1x-hook':
+        dot1x_hook(sys.argv[2:])
     else:
         Cli().run()
 

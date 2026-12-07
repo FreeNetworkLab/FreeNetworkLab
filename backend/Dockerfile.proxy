@@ -3,9 +3,9 @@
 #   docker build -f backend/Dockerfile.proxy -t fnl-proxy .
 FROM node:22-alpine
 LABEL org.opencontainers.image.title="fnl-proxy" \
-      org.opencontainers.image.description="Free-Networking-labs のプロキシ（console・capture・collab・ovs-helper）" \
+      org.opencontainers.image.description="FreeNetworkLab のプロキシ（console・capture・collab・ovs-helper）" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="https://github.com/FreeNetworkLab/Free-Networking-labs" \
+      org.opencontainers.image.source="https://github.com/FreeNetworkLab/FreeNetworkLab" \
       org.opencontainers.image.documentation="含まれるソフトのライセンスは、イメージの /licenses を参照"
 RUN apk add --no-cache openssl
 WORKDIR /app

@@ -9,7 +9,7 @@ export const DND_MIME_TYPE = 'application/reactflow-node-kind'
 export const LABEL_DND_VALUE = 'label'
 export const AREA_DND_VALUE = 'area'
 
-const paletteOrder: PaletteNodeKind[] = ['router', 'l2-switch', 'l3-switch', 'pc']
+const paletteOrder: PaletteNodeKind[] = ['router', 'l2-switch', 'l3-switch', 'pc', 'radius', 'server']
 
 // パレットの各項目の記号（絵文字をやめて、ほかのアイコンと同じ線の太さ・色の規則にそろえた）
 const PALETTE_ICON: Record<PaletteNodeKind, IconName> = {
@@ -17,6 +17,8 @@ const PALETTE_ICON: Record<PaletteNodeKind, IconName> = {
   'l2-switch': 'switch',
   'l3-switch': 'l3switch',
   pc: 'pc',
+  radius: 'server',
+  server: 'server',
 }
 
 export default function NodePalette() {

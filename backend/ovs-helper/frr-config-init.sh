@@ -9,13 +9,22 @@
 #   「そのユーザーのラボ配下にfrr-configを作って所有者をそのユーザーにする」だけを行う
 #   このラッパーをsudoersで許可する（ovs-bridge時代のlink-delete.shと同じ方針。link-delete.shは2026-10-15に削除）。
 #
-# 呼び出し：sudo -n ovs-helper-frr-config-init <ユーザー名> <ラボ名> <ノード名> [router|switch]
+# 呼び出し：sudo -n ovs-helper-frr-config-init <ユーザー名> <ラボ名> <ノード名> [router|switch|radius|server|pc]
 #   router（省略時）：frr-config/<ノード名>/にdaemons/frr.conf/vtysh.confを作る。
 #     daemonsの内容は標準入力で受け取る（server.jsのFRR_DEFAULT_DAEMONSが唯一の定義元）。
 #     既存ファイルは絶対に上書きしない（学生が`write memory`した設定を守るため）。
 #   switch（2026-10-14追加）：switch-config/<ノード名>/を空のディレクトリとして作るだけ。
 #     L2スイッチ（backend/l2switch/）の/etc/fnl-switchにbind mountし、swcliの`write memory`
 #     （startup.json）をコンテナの作り直しを越えて残す。中身はコンテナ内のroot（swcli）が書く。
+#
+#   server（2026-12-02追加）：server-config/<ノード名>/を空のディレクトリとして作るだけ（サーバーノードの/etc/fnl-serverにbind mount。
+#     svcliの`write memory`と、TFTPで受け取ったファイルを、コンテナの作り直しを越えて残す）。
+#
+#   pc（2026-12-02追加）：pc-config/<ノード名>/を空のディレクトリとして作るだけ（PCノードの/etc/fnl-pcにbind mount。
+#     802.1Xの設定ファイル（wpa_supplicant.conf）などを、コンテナの作り直しを越えて残す）。
+#
+#   radius（2026-11-30追加）：radius-config/<ノード名>/を空のディレクトリとして作るだけ（RADIUSノードの/etc/fnl-radiusにbind mount。
+#     rdcliの`write memory`と、証明書（CA）を、コンテナの作り直しを越えて残す）。
 #
 # セットアップ（初回のみ、sudo必要）:
 #   sudo cp backend/ovs-helper/frr-config-init.sh /usr/local/sbin/ovs-helper-frr-config-init
@@ -44,7 +53,7 @@ fail() { echo "refused: $1" >&2; exit 1; }
 printf '%s' "$user"   | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]*$' || fail "invalid user"
 printf '%s' "$lab"    | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_-]*$'  || fail "invalid lab"
 printf '%s' "$router" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_-]*$'  || fail "invalid router"
-case "$mode" in router) sub=frr-config ;; switch) sub=switch-config ;; *) fail "invalid mode" ;; esac
+case "$mode" in router) sub=frr-config ;; switch) sub=switch-config ;; radius) sub=radius-config ;; server) sub=server-config ;; pc) sub=pc-config ;; *) fail "invalid mode" ;; esac
 
 if [ -n "${FNL_PASSWD_FILE:-}" ]; then
   entry="$(awk -F: -v u="$user" '$1 == u { print; exit }' "$FNL_PASSWD_FILE")"
@@ -74,6 +83,8 @@ for d in "$udir/$lab" "$udir/$lab/$sub" "$udir/$lab/$sub/$router"; do
 done
 dir="$udir/$lab/$sub/$router"
 [ "$mode" = switch ] && exit 0
+[ "$mode" = radius ] && exit 0
+[ "$mode" = server ] && exit 0
 
 write_if_missing() {  # $1=ファイル名、内容は標準入力
   f="$dir/$1"

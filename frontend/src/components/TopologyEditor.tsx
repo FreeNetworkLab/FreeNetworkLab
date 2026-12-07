@@ -81,7 +81,7 @@ import './TopologyEditor.css'
 import { Icon } from './Icon'
 
 // パレットの種別ごとに「R1」「SW1」「PC1」のような短い表示名を振るための接頭辞とカウンター
-const SHORT_LABEL_PREFIX: Record<PaletteNodeKind, string> = { router: 'R', 'l2-switch': 'SW', 'l3-switch': 'L3SW', pc: 'PC' }
+const SHORT_LABEL_PREFIX: Record<PaletteNodeKind, string> = { router: 'R', 'l2-switch': 'SW', 'l3-switch': 'L3SW', pc: 'PC', radius: 'RAD', server: 'SRV' }
 
 const nodeTypes = { topoNode: TopologyNode, labelNode: LabelNode, areaNode: AreaNode }
 const edgeTypes = { floating: FloatingEdge }
@@ -130,7 +130,7 @@ function makeNodeData(kind: PaletteNodeKind, shortLabel: string): TopoNodeData {
 // 下のuseEffectで既存ラボのYAMLから復元するので、このinitialNodes/initialEdgesは使われない）
 const initialNodes: Node[] = []
 const initialEdges: Edge[] = []
-const initialCounters: Record<PaletteNodeKind, number> = { router: 0, 'l2-switch': 0, 'l3-switch': 0, pc: 0 }
+const initialCounters: Record<PaletteNodeKind, number> = { router: 0, 'l2-switch': 0, 'l3-switch': 0, pc: 0, radius: 0, server: 0 }
 
 // ラベル・エリアのid採番。crypto.randomUUID()はセキュアコンテキスト（https/localhost）でしか
 // 使えず、LANのIPに http:// でアクセスする運用（設計メモ（非公開）参照）があるため使わない
@@ -160,10 +160,17 @@ const IFACE_OPTIONS = Array.from({ length: 8 }, (_, i) => `eth${i + 1}`)
 const ROUTER_CONSOLE_AUTO_COMMAND = 'while true; do vtysh; done'
 // L2スイッチも同じ仕組みでCisco風CLI（backend/l2switch/swcli.py）だけを使わせる（2026-10-14）
 const SWITCH_CONSOLE_AUTO_COMMAND = 'while true; do swcli; done'
+// RADIUSサーバーも同じ仕組みで、Cisco風CLI（backend/radius/rdcli.py）だけを使わせる（2026-11-30）
+const RADIUS_CONSOLE_AUTO_COMMAND = 'while true; do rdcli; done'
+
+// サーバー（DHCP・DNS・Web・syslog・NTP・TFTP）も同じ仕組みで、Cisco風CLI（backend/server/svcli.py）だけを使わせる（2026-12-02）
+const SERVER_CONSOLE_AUTO_COMMAND = 'while true; do svcli; done'
 
 function consoleAutoCommand(kind: PaletteNodeKind | undefined): string | undefined {
   if (kind === 'router') return ROUTER_CONSOLE_AUTO_COMMAND
   if (isSwitchKind(kind)) return SWITCH_CONSOLE_AUTO_COMMAND
+  if (kind === 'radius') return RADIUS_CONSOLE_AUTO_COMMAND
+  if (kind === 'server') return SERVER_CONSOLE_AUTO_COMMAND
   return undefined
 }
 
@@ -1481,13 +1488,12 @@ function TopologyEditorInner() {
     : false
 
   const nodeKind = (id: string) => (nodes.find((n) => n.id === id)?.data as Partial<TopoNodeData> | undefined)?.kind
-  const sourceIsSwitch = pendingConnection ? isSwitchKind(nodeKind(pendingConnection.source)) : false
-  const targetIsSwitch = pendingConnection ? isSwitchKind(nodeKind(pendingConnection.target)) : false
   // ルーターはIPアドレス設定をvtyshのCLIで行う方針にしたため、GUIのプレーンなアドレス/
   // ゲートウェイ入力欄はPCにしか出さない（2026-10-07方針変更：「ルーターはCLIで設定しないと
   // 意味がない」指摘対応。設計メモ（非公開）参照）
-  const sourceIsRouter = pendingConnection ? nodeKind(pendingConnection.source) === 'router' : false
-  const targetIsRouter = pendingConnection ? nodeKind(pendingConnection.target) === 'router' : false
+  // アドレス・ゲートウェイの入力欄はPCだけ。RADIUSサーバーもLinuxコンテナだが、IPはコンソールのメニューで設定する
+  const sourceIsPc = pendingConnection ? nodeKind(pendingConnection.source) === 'pc' : false
+  const targetIsPc = pendingConnection ? nodeKind(pendingConnection.target) === 'pc' : false
 
   const onDragOver = useCallback((event: React.DragEvent) => {
     event.preventDefault()
@@ -2080,7 +2086,7 @@ function TopologyEditorInner() {
                     </select>
                   </label>
                   {sourceIfaceConflict && <span className="topology-editor__modal-warn">既に使用中のI/Fです</span>}
-                  {!sourceIsSwitch && !sourceIsRouter && (
+                  {sourceIsPc && (
                     <div className="topology-editor__modal-vlan">
                       <input
                         value={pendingSourceAddress}
@@ -2109,7 +2115,7 @@ function TopologyEditorInner() {
                     </select>
                   </label>
                   {targetIfaceConflict && <span className="topology-editor__modal-warn">既に使用中のI/Fです</span>}
-                  {!targetIsSwitch && !targetIsRouter && (
+                  {targetIsPc && (
                     <div className="topology-editor__modal-vlan">
                       <input
                         value={pendingTargetAddress}

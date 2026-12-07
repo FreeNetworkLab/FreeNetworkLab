@@ -10,3 +10,6 @@ interface ImportMetaEnv {
 interface ImportMeta {
   readonly env: ImportMetaEnv
 }
+
+// ビルド時に vite.config.ts が埋め込む版（v0.4.0、開発中は git describe の値）
+declare const __APP_VERSION__: string

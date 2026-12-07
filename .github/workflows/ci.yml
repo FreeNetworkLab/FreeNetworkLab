@@ -63,10 +63,19 @@ jobs:
       - name: 静的チェック（pyflakes）
         run: |
           pip install pyflakes
-          python -m pyflakes backend/l2switch/swcli.py backend/l2switch/l3.py backend/l2switch/acl.py backend/l2switch/test_swcli.py backend/l2switch/test_l3.py backend/l2switch/test_acl.py
+          python -m pyflakes backend/l2switch/swcli.py backend/l2switch/l3.py backend/l2switch/acl.py backend/l2switch/test_swcli.py backend/l2switch/test_l3.py backend/l2switch/test_acl.py backend/cli-common/clikit.py backend/cli-common/test_clikit.py backend/radius/rdcli.py backend/radius/test_rdcli.py backend/server/svcli.py backend/server/svsvc.py backend/server/test_svcli.py
       - name: テスト
         working-directory: backend/l2switch
         run: python -m unittest -v test_swcli test_l3 test_acl
+      - name: ノード共通のCLI部品のテスト
+        working-directory: backend/cli-common
+        run: python -m unittest -v test_clikit
+      - name: RADIUSノードのCLIのテスト
+        working-directory: backend/radius
+        run: python -m unittest -v test_rdcli
+      - name: サーバーノードのCLI・サービスのテスト
+        working-directory: backend/server
+        run: python -m unittest -v test_svcli
 
   backend-js:
     name: backend（Nodeのプロキシの構文）

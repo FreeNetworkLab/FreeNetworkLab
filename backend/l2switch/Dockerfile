@@ -13,8 +13,10 @@
 #   fnl/l2switch:11（2026-10-26）：起動時の表示を「FreeNetworkLab L2(L3) switch」に
 #   fnl/l2switch:12（2026-10-26）：LLDPのシステム説明も同じ名前に
 #   fnl/l2switch:13（2026-11-18）：/licenses（ライセンスの明記）を追加。ビルドの文脈をリポジトリのルートに変更
+#   fnl/l2switch:14（2026-11-26〜）：Q-in-Q（switchport mode dot1q-tunnel）、802.1X（hostapd・openssl。台帳方式と、RADIUS〔aaa・radius server。2026-11-30〜〕）
+#   fnl/l2switch:15（2026-12-02〜）：syslogサーバーへの送信（logging host・trap・facility）
 #
-#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:13 .      ← リポジトリのルートで
+#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:15 .      ← リポジトリのルートで
 
 # mstpdはAlpineのパッケージに無いのでソースから作る。コンテナの中で動かすための改修はmstpd/fnl.patch
 FROM alpine:3.22 AS mstpd
@@ -28,11 +30,12 @@ RUN git apply fnl.patch \
  && make -j"$(nproc)" && make install DESTDIR=/out
 
 FROM alpine:3.22
-RUN apk add --no-cache iproute2 iproute2-tc python3 libmnl lldpd
+RUN apk add --no-cache iproute2 iproute2-tc python3 libmnl lldpd hostapd openssl
 COPY --from=mstpd /out/usr/sbin/mstpd /out/usr/sbin/mstpctl /usr/sbin/
 COPY backend/l2switch/swcli.py /usr/local/bin/swcli
 COPY backend/l2switch/fnl-switch-start /usr/local/bin/fnl-switch-start
-RUN chmod 755 /usr/local/bin/swcli /usr/local/bin/fnl-switch-start
+COPY backend/l2switch/fnl-dot1x-hook /usr/local/bin/fnl-dot1x-hook
+RUN chmod 755 /usr/local/bin/swcli /usr/local/bin/fnl-switch-start /usr/local/bin/fnl-dot1x-hook
 # ライセンスの明記（2026-11-18〜）：このリポジトリの LICENSE、外部ソフトの一覧、GPL-2.0、入っている Alpine のパッケージの一覧
 COPY LICENSE THIRD-PARTY-LICENSES.md licenses/GPL-2.0.txt /licenses/
 COPY backend/docker/collect-licenses.sh /tmp/collect-licenses.sh

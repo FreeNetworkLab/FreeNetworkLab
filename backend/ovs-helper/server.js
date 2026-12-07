@@ -159,12 +159,12 @@ function initNodeConfig(username, labName, nodeName, mode) {
       cmd,
       cmdArgs,
       (error, _stdout, stderr) => {
-        const what = mode === 'switch' ? 'スイッチ' : 'FRR'
+        const what = mode === 'switch' ? 'スイッチ' : mode === 'radius' ? 'RADIUSサーバー' : mode === 'server' ? 'サーバー' : mode === 'pc' ? 'PC' : 'FRR'
         if (error) reject(new Error(`${what}設定の用意に失敗しました: ${String(stderr).trim() || error.message}`))
         else resolve()
       },
     )
-    child.stdin.end(mode === 'switch' ? '' : FRR_DEFAULT_DAEMONS)
+    child.stdin.end(mode === 'router' ? FRR_DEFAULT_DAEMONS : '')
   })
 }
 
@@ -177,16 +177,31 @@ async function handleSwitchConfig(req, res, token) {
   await handleNodeConfig(req, res, token, 'switch')
 }
 
+// RADIUSサーバーの設定（startup-config）と証明書（CA）の保存先を用意する（2026-11-30）
+async function handleRadiusConfig(req, res, token) {
+  await handleNodeConfig(req, res, token, 'radius')
+}
+
+// サーバーノード（DHCP・DNS・Web・syslog・NTP・TFTP）の設定（startup-config）とTFTPのファイルの保存先を用意する（2026-12-02）
+async function handleServerConfig(req, res, token) {
+  await handleNodeConfig(req, res, token, 'server')
+}
+
+// PCの設定（802.1Xの設定ファイル・DHCPを止める印）の保存先を用意する（2026-12-02）
+async function handlePcConfig(req, res, token) {
+  await handleNodeConfig(req, res, token, 'pc')
+}
+
 async function handleNodeConfig(req, res, token, mode) {
   const payload = await readJsonBody(req)
   const { labName } = payload ?? {}
-  const nodeName = mode === 'switch' ? payload?.switchName : payload?.routerName
+  const nodeName = mode === 'switch' ? payload?.switchName : mode === 'radius' ? payload?.radiusName : mode === 'server' ? payload?.serverName : mode === 'pc' ? payload?.pcName : payload?.routerName
   if (typeof labName !== 'string' || !SAFE_PATH_SEGMENT_PATTERN.test(labName)) {
     sendJson(res, 400, { error: 'labNameの形式が不正です' })
     return
   }
   if (typeof nodeName !== 'string' || !SAFE_PATH_SEGMENT_PATTERN.test(nodeName)) {
-    sendJson(res, 400, { error: `${mode === 'switch' ? 'switchName' : 'routerName'}の形式が不正です` })
+    sendJson(res, 400, { error: `${mode === 'switch' ? 'switchName' : mode === 'radius' ? 'radiusName' : mode === 'server' ? 'serverName' : mode === 'pc' ? 'pcName' : 'routerName'}の形式が不正です` })
     return
   }
 
@@ -255,6 +270,9 @@ async function handlePurgeUserLabs(req, res, token) {
 const ROUTES = {
   '/frr-config': handleFrrConfig,
   '/switch-config': handleSwitchConfig,
+  '/radius-config': handleRadiusConfig,
+  '/server-config': handleServerConfig,
+  '/pc-config': handlePcConfig,
   '/purge-user-labs': handlePurgeUserLabs,
 }
 

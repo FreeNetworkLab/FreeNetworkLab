@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Free-Networking-labs のインストール（共有サーバー用）。Ubuntu 24.04、管理者のアカウント（sudoが使える人）で実行する。
+# FreeNetworkLab のインストール（共有サーバー用）。Ubuntu 24.04、管理者のアカウント（sudoが使える人）で実行する。
 # 既定は「コンテナ方式」：Docker だけを入れ、clab-api-server・nginx・各プロキシをコンテナで動かす。
 # 利用者のアカウントはコンテナの中だけに持ち、ホストには作らない（設計メモ（非公開））。新規の導入のみ対応。
 # --legacy は従来の方式（ホストに clab-api-server・nginx・Node.js・sudoers を入れる）。すでにその方式で入れたサーバーの更新用。
@@ -142,10 +142,13 @@ if [ "$SKIP_IMAGES" = 1 ]; then echo "  --skip-images のため飛ばします�
   FRR=$(grep -oE "fnl/frr:[0-9]+" "$REPO/frontend/src/types/lab.ts" | head -1)
   L2=$(grep -oE "fnl/l2switch:[0-9]+" "$REPO/frontend/src/types/lab.ts" | head -1)
   L3=$(grep -oE "fnl/l3switch:[0-9]+" "$REPO/frontend/src/types/lab.ts" | head -1)
-  echo "  画面が使うタグ: $FRR / $L2 / $L3"
+  PC=$(grep -oE "fnl/pc:[0-9]+" "$REPO/frontend/src/types/lab.ts" | head -1)
+  RAD=$(grep -oE "fnl/radius:[0-9]+" "$REPO/frontend/src/types/lab.ts" | head -1)
+  SRV=$(grep -oE "fnl/server:[0-9]+" "$REPO/frontend/src/types/lab.ts" | head -1)
+  echo "  画面が使うタグ: $FRR / $L2 / $L3 / $PC / $RAD / $SRV"
   if [ -n "$FNL_REGISTRY" ] && [ "$BUILD_IMAGES" = 0 ]; then
     echo "  配布版 $FNL_VERSION：$FNL_REGISTRY からイメージを取得します（ビルドしません）"
-    for t in "$FRR" "$L2" "$L3"; do
+    for t in "$FRR" "$L2" "$L3" "$PC" "$RAD" "$SRV"; do
       remote="$FNL_REGISTRY/fnl-${t#fnl/}"   # fnl/frr:3 → <置き場>/fnl-frr:3
       run "${DOCKER[@]}" pull "$remote"
       run "${DOCKER[@]}" tag "$remote" "$t"
@@ -155,6 +158,9 @@ if [ "$SKIP_IMAGES" = 1 ]; then echo "  --skip-images のため飛ばします�
     run "${DOCKER[@]}" build -t "$FRR" -f "$REPO/backend/frr-router/Dockerfile" "$REPO"
     run "${DOCKER[@]}" build -t "$L2" -f "$REPO/backend/l2switch/Dockerfile" "$REPO"
     run "${DOCKER[@]}" build -t "$L3" --build-arg "BASE=$L2" -f "$REPO/backend/l2switch/Dockerfile.l3" "$REPO"
+    run "${DOCKER[@]}" build -t "$PC" -f "$REPO/backend/pc/Dockerfile" "$REPO"
+    run "${DOCKER[@]}" build -t "$RAD" -f "$REPO/backend/radius/Dockerfile" "$REPO"
+    run "${DOCKER[@]}" build -t "$SRV" -f "$REPO/backend/server/Dockerfile" "$REPO"
   fi
   run "${DOCKER[@]}" pull alpine:3.20
   echo "  Wireshark のイメージは、先に取得しておく（無いと最初のキャプチャが45秒の制限で失敗する）"

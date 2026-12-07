@@ -9,7 +9,7 @@
 #   4. systemctl --user enable --now capture-proxy.service
 
 [Unit]
-Description=Free-Networking-labs capture-proxy (noVNC relay for packet capture)
+Description=FreeNetworkLab capture-proxy (noVNC relay for packet capture)
 After=network.target
 
 [Service]

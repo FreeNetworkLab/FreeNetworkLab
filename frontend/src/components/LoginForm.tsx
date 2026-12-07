@@ -49,6 +49,7 @@ export default function LoginForm() {
         <button className="btn-primary" type="submit" disabled={isAuthenticating}>
           {isAuthenticating ? 'ログイン中...' : 'ログイン'}
         </button>
+        <p className="login-form__version">{__APP_VERSION__}</p>
       </form>
     </div>
   )

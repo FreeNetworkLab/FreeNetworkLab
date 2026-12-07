@@ -175,3 +175,9 @@
     opacity: 0.25;
   }
 }
+
+/* RADIUSサーバー：PCと同じ色で、角を丸めて区別する */
+.topo-node--radius .topo-node__badge {
+  border-radius: 10px;
+  font-size: 0.7em;
+}

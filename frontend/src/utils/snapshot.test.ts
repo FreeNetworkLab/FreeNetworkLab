@@ -56,6 +56,21 @@ describe('設定の読み書きのコマンド', () => {
     expect(cmd).toContain('> /etc/frr/frr.conf')
     expect(buildWriteConfigCommand('l2-switch', '{"a":1}')).toContain('> /etc/fnl-switch/startup.json')
   })
+  it('RADIUS・サーバーも、running-config を startup-config に写してから読む（置き場だけが違う）', () => {
+    const r = buildReadConfigCommand('radius')
+    expect(r).toContain('f=/run/fnl-radius/running.json')
+    expect(r).toContain('cp $f /etc/fnl-radius/startup.json')
+    const sv = buildReadConfigCommand('server')
+    expect(sv).toContain('cp $f /etc/fnl-server/startup.json')
+    expect(sv).not.toContain('tftp')
+    expect(buildWriteConfigCommand('radius', '{"a":1}')).toContain('> /etc/fnl-radius/startup.json')
+    expect(buildWriteConfigCommand('server', '')).toContain('rm -f /etc/fnl-server/startup.json')
+  })
+  it('RADIUS・サーバーの設定も、メタ情報として読める', () => {
+    const text = JSON.stringify({ snapshot: { version: 1, createdAt: '2026-12-02T00:00:00Z', configs: { rd1: { kind: 'radius', text: '{}' }, sv1: { kind: 'server', text: '{}' }, x: { kind: 'bogus', text: '' } } } })
+    const meta = readSnapshotMeta(text)
+    expect(Object.keys(meta?.configs ?? {})).toEqual(['rd1', 'sv1'])
+  })
   it('スイッチの空の設定はstartup-configを消す', () => {
     expect(buildWriteConfigCommand('l2-switch', '')).toContain('rm -f /etc/fnl-switch/startup.json')
   })
@@ -101,7 +116,7 @@ describe('スナップショットの読み出し', () => {
       snapshot: {
         version: 1,
         createdAt: '2026-10-18T05:00:00.000Z',
-        configs: { 'R1': { kind: 'router', text: 'a' }, '../x': { kind: 'router', text: 'b' }, R2: { kind: 'pc', text: 'c' } },
+        configs: { 'R1': { kind: 'router', text: 'a' }, '../x': { kind: 'router', text: 'b' }, R2: { kind: 'bogus', text: 'c' } },
       },
     })
     expect(Object.keys(readSnapshotMeta(text)?.configs ?? {})).toEqual(['R1'])

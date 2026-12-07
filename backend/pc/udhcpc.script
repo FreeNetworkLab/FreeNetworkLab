@@ -1,0 +1,34 @@
+#!/bin/sh
+# FNL の PC の DHCP クライアント（udhcpc）のスクリプト。リースの状態が変わるたびに、udhcpc が呼ぶ（2026-12-02〜）。
+# Alpine の既定のスクリプトとの違い（授業の「DHCP クライアント」で、そのまま動くようにするため）：
+#   - 既定経路は、管理用 eth0 の既定経路（Docker が入れる）を置き換える。既定のままだと、DHCP の既定経路（metric が大きい）が負けて、別のネットワークに出られない
+#   - DNS は、/etc/resolv.conf に直接書く（Docker の resolv.conf は差し替えられないので、既定のスクリプトの mv が失敗する）
+case "$1" in
+  deconfig)
+    ip -4 route del default dev "$interface" 2>/dev/null
+    ip -4 addr flush dev "$interface"
+    ip link set dev "$interface" up
+    ;;
+  bound|renew)
+    ip -4 addr replace "$ip/$mask" ${broadcast:+broadcast $broadcast} dev "$interface"
+    ip link set dev "$interface" up
+    if [ -n "$staticroutes" ]; then      # RFC 3442：あれば、ルーターのオプションより優先する（`宛先/長さ 経路 …` の並び）
+      set -- $staticroutes
+      while [ -n "$1" ] && [ -n "$2" ]; do
+        if [ "$2" = "0.0.0.0" ]; then ip -4 route replace "$1" dev "$interface"; else ip -4 route replace "$1" via "$2" dev "$interface"; fi
+        shift 2
+      done
+    elif [ -n "$router" ]; then
+      ip -4 route replace default via "${router%% *}" dev "$interface"
+    fi
+    if [ -n "$dns" ]; then
+      {
+        if [ -n "$search" ]; then echo "search $search"; elif [ -n "$domain" ]; then echo "search $domain"; fi
+        for d in $dns; do echo "nameserver $d"; done
+      } > /etc/resolv.conf
+    fi
+    ;;
+  leasefail) echo "udhcpc failed to get a DHCP lease" >&2 ;;
+  nak) echo "udhcpc received DHCP NAK" >&2 ;;
+esac
+exit 0

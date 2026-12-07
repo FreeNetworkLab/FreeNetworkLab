@@ -16,6 +16,11 @@
 | lldpd | LLDP／CDP | ISC | Alpine のパッケージ |
 | nftables | L3 スイッチの ACL | GPL-2.0-or-later | Alpine のパッケージ |
 | dhcp-helper | L3 スイッチの DHCP リレー | GPL-2.0-only OR GPL-3.0-only | Alpine のパッケージ |
+| hostapd | スイッチの 802.1X（認証する側） | BSD-3-Clause | Alpine のパッケージ（`fnl/l2switch`・`fnl/l3switch`）。依存の libnl3 は LGPL-2.1-or-later |
+| wpa_supplicant | PC の 802.1X（認証される側） | BSD-3-Clause | Alpine のパッケージ（`fnl/pc`） |
+| FreeRADIUS | RADIUS サーバーのノード（802.1X の認証先） | GPL-2.0-only | Alpine のパッケージ（`fnl/radius`）。ソースは https://github.com/FreeRADIUS/freeradius-server と Alpine の aports |
+| dnsmasq | サーバーのノードの DHCP・DNS | GPL-2.0-or-later（GPL-3.0 も選べる） | Alpine のパッケージ（`fnl/server`）。ソースは https://thekelleys.org.uk/dnsmasq/ |
+| BusyBox（httpd・ntpd） | サーバーのノードの Web・NTP | GPL-2.0-only | Alpine のパッケージ（`busybox`・`busybox-extras`、`fnl/server`） |
 | Alpine Linux | イメージの土台 | 各パッケージのライセンスによる | |
 | EdgeShark | キャプチャの裏方 | MIT | `backend/edgeshark/` |
 | Wireshark | パケットの解析 | GPL-2.0-or-later | ブラウザの中で動かす |

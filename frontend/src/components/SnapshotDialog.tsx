@@ -124,7 +124,7 @@ export default function SnapshotDialog({ labName, running, onTake, onRestore, on
             {working ? '処理中...' : '今の状態を保存'}
           </button>
         </div>
-        {!running && <div className="topology-editor__modal-warn">ラボが停止中のため、ルーター・スイッチの設定は保存されません（トポロジだけを保存します）。</div>}
+        {!running && <div className="topology-editor__modal-warn">ラボが停止中のため、ルーター・スイッチ・RADIUS・サーバーの設定は保存されません（トポロジだけを保存します）。</div>}
         {full && <div className="topology-editor__modal-warn">上限（{SNAPSHOT_LIMIT}個）です。不要なものを削除してください。</div>}
         {error && <div className="topology-editor__modal-warn">{error}</div>}
         {message && <div className="snapshot-dialog__message">{message}</div>}

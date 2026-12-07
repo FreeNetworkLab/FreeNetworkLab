@@ -9,7 +9,7 @@
 #   4. systemctl --user enable --now collab-proxy.service
 
 [Unit]
-Description=Free-Networking-labs collab-proxy (view-only share links)
+Description=FreeNetworkLab collab-proxy (view-only share links)
 After=network.target
 
 [Service]

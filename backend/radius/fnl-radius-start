@@ -1,0 +1,25 @@
+#!/bin/sh
+# RADIUS ノードの起動。起動のたびに startup-config から running-config を作り直し（実機の電源投入と同じ）、
+# 証明書（初回だけ作る。/etc/fnl-radius がホストにマウントされていれば残る）を整えて、FreeRADIUS とエージェントを動かし続ける。
+mkdir -p /run/fnl-radius /etc/fnl-radius /var/log/radius
+if [ -f /etc/fnl-radius/startup.json ]; then
+  cp /etc/fnl-radius/startup.json /run/fnl-radius/running.json
+else
+  rm -f /run/fnl-radius/running.json
+fi
+# radiusd は radius ユーザーで動く。ホスト側が 750（作った人だけ）で作った置き場でも、証明書まで辿れるように、通り抜けだけ許す
+chmod o+x /etc/fnl-radius 2>/dev/null
+CERTS=/etc/fnl-radius/certs
+if [ ! -f "$CERTS/server.pem" ] || [ ! -f "$CERTS/ca.pem" ]; then
+  rm -rf "$CERTS"; mkdir -p "$CERTS"
+  cp -a /etc/raddb/certs.dist/. "$CERTS"/
+  (cd "$CERTS" && make index.txt serial ca server >/var/log/radius/certs.log 2>&1)
+fi
+rm -rf /etc/raddb/certs; ln -s "$CERTS" /etc/raddb/certs
+/usr/local/bin/rdcli --apply
+trap 'exit 0' TERM INT
+/usr/local/bin/rdcli --agent &
+while :; do
+  radiusd -f
+  sleep 1
+done

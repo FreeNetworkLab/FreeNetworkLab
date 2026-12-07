@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nginx を入れて Free-Networking-labs の入口として設定する（要sudo。冪等）。
+# nginx を入れて FreeNetworkLab の入口として設定する（要sudo。冪等）。
 # 使い方: bash backend/nginx/install.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"

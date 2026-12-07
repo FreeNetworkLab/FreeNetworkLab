@@ -40,3 +40,4 @@ venv/
 *.pem
 *.key
 secrets.*
+bench-results/

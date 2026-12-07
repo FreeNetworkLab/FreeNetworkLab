@@ -11,7 +11,7 @@
 #   5. （再起動後も自動起動させたい場合のみ）loginctl enable-linger $USER
 
 [Unit]
-Description=Free-Networking-labs console-proxy (WebSocket relay for integrated console)
+Description=FreeNetworkLab console-proxy (WebSocket relay for integrated console)
 After=network.target
 
 [Service]

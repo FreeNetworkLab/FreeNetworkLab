@@ -1,0 +1,14 @@
+#!/bin/sh
+# サーバーノードの起動。起動のたびに startup-config から running-config を作り直し（実機の電源投入と同じ）、
+# エージェント（svcli --agent）を動かし続ける。エージェントが、dnsmasq・httpd・syslog の受信・TFTP・NTP を、設定に合わせて起動・停止する。
+mkdir -p /run/fnl-server /etc/fnl-server /var/log/fnl /var/lib/misc /etc/fnl-server/tftp /var/www/fnl
+if [ -f /etc/fnl-server/startup.json ]; then
+  cp /etc/fnl-server/startup.json /run/fnl-server/running.json
+else
+  rm -f /run/fnl-server/running.json
+fi
+# ホスト側が 750（作った人だけ）で作った置き場でも、読めるように、通り抜けだけ許す
+chmod o+x /etc/fnl-server 2>/dev/null
+# TFTP の置き場は、設定と同じ置き場の中（ラボを作り直しても、バックアップが残る）。書き込める（スイッチ・ルーターの設定のバックアップ先）
+chmod 777 /etc/fnl-server/tftp 2>/dev/null
+exec /usr/local/bin/svcli --agent

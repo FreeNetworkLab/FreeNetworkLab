@@ -1,5 +1,5 @@
 # タグ（v0.1.0 など）を push すると、ノードのイメージを GHCR に公開し、配布用の tar.gz を GitHub Release に載せる。
-# 初回だけ、GHCR のパッケージ（fnl-frr・fnl-l2switch・fnl-l3switch・fnl-web・fnl-proxy）を Public にする（Packages の設定画面）。
+# 初回だけ、GHCR のパッケージ（fnl-frr・fnl-l2switch・fnl-l3switch・fnl-pc・fnl-radius・fnl-server・fnl-web・fnl-proxy）を Public にする（Packages の設定画面）。
 name: Release
 
 on:
@@ -28,6 +28,9 @@ jobs:
           echo "frr=$(grep -oE 'fnl/frr:[0-9]+' frontend/src/types/lab.ts | head -1 | cut -d: -f2)" >> "$GITHUB_OUTPUT"
           echo "l2=$(grep -oE 'fnl/l2switch:[0-9]+' frontend/src/types/lab.ts | head -1 | cut -d: -f2)" >> "$GITHUB_OUTPUT"
           echo "l3=$(grep -oE 'fnl/l3switch:[0-9]+' frontend/src/types/lab.ts | head -1 | cut -d: -f2)" >> "$GITHUB_OUTPUT"
+          echo "pc=$(grep -oE 'fnl/pc:[0-9]+' frontend/src/types/lab.ts | head -1 | cut -d: -f2)" >> "$GITHUB_OUTPUT"
+          echo "radius=$(grep -oE 'fnl/radius:[0-9]+' frontend/src/types/lab.ts | head -1 | cut -d: -f2)" >> "$GITHUB_OUTPUT"
+          echo "server=$(grep -oE 'fnl/server:[0-9]+' frontend/src/types/lab.ts | head -1 | cut -d: -f2)" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -44,7 +47,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=GPL-2.0-or-later AND GPL-2.0-only AND ISC AND MIT
-            org.opencontainers.image.description=Free-Networking-labs のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
+            org.opencontainers.image.description=FreeNetworkLab のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
       - name: L2スイッチのイメージ
         uses: docker/build-push-action@v6
         with:
@@ -55,7 +58,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=GPL-2.0-or-later AND GPL-2.0-only AND ISC AND MIT
-            org.opencontainers.image.description=Free-Networking-labs のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
+            org.opencontainers.image.description=FreeNetworkLab のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
       - name: L3スイッチのイメージ
         uses: docker/build-push-action@v6
         with:
@@ -67,20 +70,54 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=GPL-2.0-or-later AND GPL-2.0-only AND ISC AND MIT
-            org.opencontainers.image.description=Free-Networking-labs のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
+            org.opencontainers.image.description=FreeNetworkLab のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
+      - name: PCのイメージ
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/pc/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.registry }}/fnl-pc:${{ steps.meta.outputs.pc }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=GPL-2.0-only AND BSD-3-Clause AND MIT
+            org.opencontainers.image.description=FreeNetworkLab のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
+      - name: RADIUSサーバーのイメージ
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/radius/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.registry }}/fnl-radius:${{ steps.meta.outputs.radius }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=GPL-2.0-only AND BSD-3-Clause AND MIT
+            org.opencontainers.image.description=FreeNetworkLab のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
+      - name: サーバーのイメージ
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/server/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.registry }}/fnl-server:${{ steps.meta.outputs.server }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=GPL-2.0-only AND BSD-3-Clause AND MIT
+            org.opencontainers.image.description=FreeNetworkLab のノードのイメージ（ソースとライセンスは source のリポジトリを参照）
       - name: 画面と入口のイメージ（fnl-web）
         uses: docker/build-push-action@v6
         with:
           context: .
           file: backend/nginx/Dockerfile
           push: true
+          build-args: FNL_VERSION=${{ github.ref_name }}
           tags: |
             ${{ steps.meta.outputs.registry }}/fnl-web:${{ steps.meta.outputs.ver }}
             ${{ steps.meta.outputs.registry }}/fnl-web:latest
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
-            org.opencontainers.image.description=Free-Networking-labs の画面と入口（nginx）
+            org.opencontainers.image.description=FreeNetworkLab の画面と入口（nginx）
       - name: プロキシのイメージ（fnl-proxy）
         uses: docker/build-push-action@v6
         with:
@@ -93,7 +130,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
-            org.opencontainers.image.description=Free-Networking-labs のプロキシ（console・capture・collab・ovs-helper）
+            org.opencontainers.image.description=FreeNetworkLab のプロキシ（console・capture・collab・ovs-helper）
       - name: 配布用の tar.gz を作る
         run: bash tools/make-dist.sh "${{ steps.meta.outputs.ver }}" "${{ steps.meta.outputs.registry }}" dist-out
       - name: compose だけで入れるためのファイルを作る（版を固定する）
@@ -104,4 +141,8 @@ jobs:
       - name: Release に載せる
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" dist-out/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          # v0.4.0-rc2 のように「-」を含むタグは、リリース候補。Release も「先行リリース」（最新版の扱いにしない）にする
+          flags=""
+          case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist-out/* --title "$GITHUB_REF_NAME" --generate-notes $flags

@@ -9,6 +9,8 @@ const KIND_VISUAL: Record<PaletteNodeKind, { badge: string; className: string }>
   'l2-switch': { badge: 'SW', className: 'topo-node--switch' },
   'l3-switch': { badge: 'L3', className: 'topo-node--switch topo-node--l3switch' },
   pc: { badge: 'PC', className: 'topo-node--pc' },
+  radius: { badge: 'AAA', className: 'topo-node--pc topo-node--radius' },
+  server: { badge: 'SRV', className: 'topo-node--pc topo-node--radius' },
 }
 
 // 接続はどの向きからでも作れるようにしたいので、四方にハンドルを置く

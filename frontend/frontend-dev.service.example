@@ -11,7 +11,7 @@
 #   4. systemctl --user enable --now frontend-dev.service
 
 [Unit]
-Description=Free-Networking-labs frontend (vite dev server)
+Description=FreeNetworkLab frontend (vite dev server)
 After=network.target
 
 [Service]

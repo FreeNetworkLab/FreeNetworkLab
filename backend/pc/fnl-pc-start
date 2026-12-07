@@ -1,0 +1,77 @@
+#!/bin/sh
+# PC ノードの起動：すべてのポート（eth1〜）で、DHCP でアドレスを取る。線をつなぐ・抜くのに合わせて、取り直す・手放す。
+#   ・線が抜けた（carrier が無い）→ DHCP をやめて、DHCP で得たアドレスを消す。つないだら、取り直す（別のネットワークにつなぎ替えても、古いアドレスが残らない）
+#   ・/etc/fnl-pc/no-dhcp-ethN があるポートは、DHCP をしない（`ip addr add` で手で付けたアドレスを、上書きさせないため）
+#   ・/etc/fnl-pc/wpa_supplicant.conf（eth1）・wpa_supplicant-ethN.conf（そのポート）があれば、802.1X の認証を行う。内容を変えると、自動で読み直す
+# /etc/fnl-pc は、ホスト側（pc-config/<ノード名>/）に残る。ラボを作り直しても、この中のファイルは消えない。
+D=/etc/fnl-pc
+R=/run/fnl-pc
+mkdir -p "$D" "$R"
+if [ ! -e "$D/wpa_supplicant.conf.example" ]; then
+  cat > "$D/wpa_supplicant.conf.example" <<'EX'
+# 802.1X（PEAP）の認証される側の設定の例。これを wpa_supplicant.conf（eth1 用）という名前にして、書き換える：
+#   cp /etc/fnl-pc/wpa_supplicant.conf.example /etc/fnl-pc/wpa_supplicant.conf ; vi /etc/fnl-pc/wpa_supplicant.conf
+# 別のポート用は、wpa_supplicant-eth2.conf のように名前を付ける。保存すると、数秒で認証が始まる（状態：wpa_cli -i eth1 status）。
+# CA 証明書は、スイッチ（台帳方式）・RADIUS ノードの `show dot1x ca`・`show radius ca` の出力を、/etc/fnl-pc/ca.pem に貼る。
+ctrl_interface=/var/run/wpa_supplicant
+ap_scan=0
+network={
+ key_mgmt=IEEE8021X
+ eap=PEAP
+ identity="alice"
+ password="secret123"
+ phase1="peapver=0"
+ phase2="auth=MSCHAPV2"
+ ca_cert="/etc/fnl-pc/ca.pem"
+ eapol_flags=0
+}
+EX
+fi
+
+stop_pid() { # $1=pidファイル
+  if [ -f "$1" ]; then
+    kill "$(cat "$1")" 2>/dev/null
+    rm -f "$1"
+  fi
+}
+alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+trap 'for f in "$R"/*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done; exit 0' TERM INT
+
+while :; do
+  for p in /sys/class/net/eth[1-9]*; do
+    [ -e "$p" ] || continue
+    n=${p##*/}
+    ip link show "$n" 2>/dev/null | head -1 | grep -q '<[^>]*UP' || ip link set "$n" up 2>/dev/null
+
+    # ---- 802.1X ----
+    conf=
+    [ -f "$D/wpa_supplicant-$n.conf" ] && conf="$D/wpa_supplicant-$n.conf"
+    [ "$n" = eth1 ] && [ -f "$D/wpa_supplicant.conf" ] && conf="$D/wpa_supplicant.conf"
+    if [ -n "$conf" ]; then
+      sum=$(cksum < "$conf")
+      if ! alive "$R/wpa-$n.pid" || [ "$sum" != "$(cat "$R/wpa-$n.sum" 2>/dev/null)" ]; then
+        stop_pid "$R/wpa-$n.pid"
+        wpa_supplicant -i "$n" -D wired -c "$conf" >/dev/null 2>&1 &
+        echo $! > "$R/wpa-$n.pid"; echo "$sum" > "$R/wpa-$n.sum"
+      fi
+    else
+      stop_pid "$R/wpa-$n.pid"
+    fi
+
+    # ---- DHCP ----
+    if [ -e "$D/no-dhcp-$n" ]; then
+      stop_pid "$R/dhcp-$n.pid"
+      continue
+    fi
+    if [ "$(cat "$p/carrier" 2>/dev/null)" = 1 ]; then
+      if ! alive "$R/dhcp-$n.pid"; then
+        udhcpc -f -i "$n" -S -t 3 -T 2 -A 5 -s /usr/share/udhcpc/default.script -x "hostname:$(hostname)" >/dev/null 2>&1 &
+        echo $! > "$R/dhcp-$n.pid"
+      fi
+    elif [ -f "$R/dhcp-$n.pid" ]; then   # 線が抜けた：DHCP をやめ、DHCP で得たアドレス・経路を消す
+      stop_pid "$R/dhcp-$n.pid"
+      ip -4 addr flush dev "$n" 2>/dev/null
+    fi
+  done
+  sleep 1
+done

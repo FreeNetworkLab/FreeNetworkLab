@@ -35,7 +35,17 @@ export function isSnapshotLabName(name: string): boolean {
   return SNAPSHOT_NAME_PATTERN.test(name)
 }
 
-export type ConfigNodeKind = 'router' | 'l2-switch'
+export type ConfigNodeKind = 'router' | 'l2-switch' | 'radius' | 'server'
+
+export const CONFIG_NODE_KINDS: ConfigNodeKind[] = ['router', 'l2-switch', 'radius', 'server']
+
+// スイッチ・RADIUS・サーバーは、running-config（/run/…/running.json）を startup-config（ホストに残る置き場の startup.json）に写す
+// （write memory と同じ）。置き場の場所だけが違う。サーバーの TFTP のファイル（tftp/）は、大きくなりうるので入れない（2026-12-02）
+const JSON_CONFIG_PATHS: Record<Exclude<ConfigNodeKind, 'router'>, { run: string; dir: string; file: string }> = {
+  'l2-switch': { run: '/run/fnl-switch/running.json', dir: '/etc/fnl-switch', file: 'startup.json' },
+  radius: { run: '/run/fnl-radius/running.json', dir: '/etc/fnl-radius', file: 'startup.json' },
+  server: { run: '/run/fnl-server/running.json', dir: '/etc/fnl-server', file: 'startup.json' },
+}
 
 export interface NodeConfig {
   kind: ConfigNodeKind
@@ -69,7 +79,9 @@ export function buildReadConfigCommand(kind: ConfigNodeKind): string {
   if (kind === 'router') {
     return `sh -c 'vtysh -c "write memory" >/dev/null && cat /etc/frr/frr.conf | base64 | tr -d "\\n"'`
   }
-  return `sh -c 'f=/run/fnl-switch/running.json; if [ -f $f ]; then cp $f /etc/fnl-switch/startup.json; fi; cat /etc/fnl-switch/startup.json 2>/dev/null | base64 | tr -d "\\n"; true'`
+  const { run, dir, file } = JSON_CONFIG_PATHS[kind]
+  const copy = `f=${run}; if [ -f $f ]; then cp $f ${dir}/${file}; fi; `
+  return `sh -c '${copy}cat ${dir}/${file} 2>/dev/null | base64 | tr -d "\\n"; true'`
 }
 
 // 読み取りの出力（base64）を元の文字列に戻す。標準出力をそのまま返すと、スイッチの設定（JSON）を
@@ -90,10 +102,12 @@ function toBase64(text: string): string {
 // 保存先に設定の全文を書く。bind mountされたファイルは差し替えられないので、同じファイルの中身を書き換える
 // （labTopology.buildWipeCommandと同じ事情）。スイッチの空の設定は、startup-configを消す（初期状態）
 export function buildWriteConfigCommand(kind: ConfigNodeKind, text: string): string {
-  if (kind === 'l2-switch' && text.trim() === '') {
-    return `sh -c 'rm -f /etc/fnl-switch/startup.json /etc/fnl-switch/startup.json.tmp'`
+  if (kind !== 'router') {
+    const { dir, file } = JSON_CONFIG_PATHS[kind]
+    if (text.trim() === '') return `sh -c 'rm -f ${dir}/${file} ${dir}/${file}.tmp'`
+    return `sh -c 'echo ${toBase64(text)} | base64 -d > ${dir}/${file}'`
   }
-  const target = kind === 'router' ? '/etc/frr/frr.conf' : '/etc/fnl-switch/startup.json'
+  const target = '/etc/frr/frr.conf'
   return `sh -c 'echo ${toBase64(text)} | base64 -d > ${target}'`
 }
 
@@ -165,7 +179,7 @@ export function readSnapshotMeta(annotationsText: string | null): SnapshotMeta |
     const configs: Record<string, NodeConfig> = {}
     for (const [name, c] of Object.entries(raw.configs ?? {})) {
       if (!isValidNodeName(name)) continue
-      if (c && (c.kind === 'router' || c.kind === 'l2-switch') && typeof c.text === 'string') configs[name] = { kind: c.kind, text: c.text }
+      if (c && CONFIG_NODE_KINDS.includes(c.kind as ConfigNodeKind) && typeof c.text === 'string') configs[name] = { kind: c.kind as ConfigNodeKind, text: c.text }
     }
     return {
       version: 1,

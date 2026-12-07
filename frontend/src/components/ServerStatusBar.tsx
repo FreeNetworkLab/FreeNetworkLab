@@ -139,6 +139,7 @@ export default function ServerStatusBar({ items }: { items: ServerStatusItem[] }
         />
       )}
       <span className="server-status__spacer" />
+      <span className="server-status__time" title="この画面の版">{__APP_VERSION__}　</span>
       <span className="server-status__time">{error ? '取得できません' : time && `${time} 更新`}</span>
     </footer>
   )

@@ -27,7 +27,7 @@ import {
   type TopologyContent,
 } from '../api/client'
 import { dump as dumpYaml, load as loadYaml } from 'js-yaml'
-import { ensureFrrConfig, ensureSwitchConfig } from '../api/ovsHelperClient'
+import { ensureFrrConfig, ensurePcConfig, ensureRadiusConfig, ensureServerConfig, ensureSwitchConfig } from '../api/ovsHelperClient'
 import { readLabTitle, serializeAnnotations } from './annotations'
 import type { PaletteNodeKind } from '../types/lab'
 import { assertExecOk, buildNodeSyncCommands, buildTopologyContent, buildWipeCommand, parseImportedTopology, topologyToYaml } from './labTopology'
@@ -87,10 +87,16 @@ export function freshNodesOf(result: ApplyResponse): string[] {
 
 // ルーター・スイッチのbind mount先（frr-config/<router>/、switch-config/<switch>/）をapplyより前に
 // 用意する。既存のファイルは上書きされない
-export async function prepareNodeConfigs(labName: string, built: { routerClabNames: string[]; switchClabNames: string[] }) {
+export async function prepareNodeConfigs(
+  labName: string,
+  built: { routerClabNames: string[]; switchClabNames: string[]; radiusClabNames?: string[]; serverClabNames?: string[]; pcClabNames?: string[] },
+) {
   await Promise.all([
     ...built.routerClabNames.map((name) => ensureFrrConfig(labName, name)),
     ...built.switchClabNames.map((name) => ensureSwitchConfig(labName, name)),
+    ...(built.radiusClabNames ?? []).map((name) => ensureRadiusConfig(labName, name)),
+    ...(built.serverClabNames ?? []).map((name) => ensureServerConfig(labName, name)),
+    ...(built.pcClabNames ?? []).map((name) => ensurePcConfig(labName, name)),
   ])
 }
 
@@ -380,11 +386,13 @@ export async function deleteSnapshotsOf(parentLab: string, files: { labName: str
 // 取れなかったノード（停止中など）はskippedに入れる。PCには保存する設定が無い
 export async function readNodeConfigs(
   labName: string,
-  built: Pick<BuiltTopology, 'routerClabNames' | 'switchClabNames'>,
+  built: Pick<BuiltTopology, 'routerClabNames' | 'switchClabNames'> & Partial<Pick<BuiltTopology, 'radiusClabNames' | 'serverClabNames'>>,
 ): Promise<{ configs: Record<string, NodeConfig>; skipped: string[] }> {
   const targets = [
     ...built.routerClabNames.map((name) => ({ name, kind: 'router' as const })),
     ...built.switchClabNames.map((name) => ({ name, kind: 'l2-switch' as const })),
+    ...(built.radiusClabNames ?? []).map((name) => ({ name, kind: 'radius' as const })),
+    ...(built.serverClabNames ?? []).map((name) => ({ name, kind: 'server' as const })),
   ]
   const configs: Record<string, NodeConfig> = {}
   const skipped: string[] = []
@@ -409,7 +417,7 @@ export async function readNodeConfigs(
 // 上限に達していたら、autoなら自動で取った古いものを1つ消して入れ、そうでなければ断る
 export async function createLabSnapshot(
   labName: string,
-  built: Pick<BuiltTopology, 'routerClabNames' | 'switchClabNames'>,
+  built: Pick<BuiltTopology, 'routerClabNames' | 'switchClabNames'> & Partial<Pick<BuiltTopology, 'radiusClabNames' | 'serverClabNames'>>,
   input: { title: string; note: string; auto?: boolean },
 ): Promise<SnapshotEntry> {
   const existing = await listLabSnapshots(labName)

@@ -11,10 +11,12 @@
 #   fnl/l3switch:8（2026-10-26）：起動時の表示を「FreeNetworkLab L3 switch」に
 #   fnl/l3switch:9（2026-10-26）：LLDPのシステム説明も同じ名前に
 #   fnl/l3switch:10（2026-11-18）：/licenses（ライセンスの明記。FRR・nftables・dhcp-helper の分も一覧に）。ビルドの文脈をリポジトリのルートに変更
+#   fnl/l3switch:11（2026-11-26）：土台の l2switch:14（Q-in-Q、hostapd・openssl）
+#   fnl/l3switch:12（2026-12-02〜）：土台の l2switch:15（syslogサーバーへの送信）
 #
-#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:13 .                      ← リポジトリのルートで
-#   docker build -f backend/l2switch/Dockerfile.l3 -t fnl/l3switch:10 .
-ARG BASE=fnl/l2switch:13
+#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:15 .                      ← リポジトリのルートで
+#   docker build -f backend/l2switch/Dockerfile.l3 -t fnl/l3switch:12 .
+ARG BASE=fnl/l2switch:15
 FROM ${BASE}
 RUN apk add --no-cache frr nftables dhcp-helper \
  && sed -i 's/^ospfd=no/ospfd=yes/; s/^bgpd=no/bgpd=yes/; s/^ripd=no/ripd=yes/; s/^vrrpd=no/vrrpd=yes/' /etc/frr/daemons

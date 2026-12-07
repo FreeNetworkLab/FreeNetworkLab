@@ -5,6 +5,9 @@ WORKDIR /w
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
+# 画面に出す版（release.yml が渡す。無ければ dev）
+ARG FNL_VERSION=dev
+ENV FNL_VERSION=$FNL_VERSION
 RUN npm run build
 # 本番用の依存のライセンスファイルを集める（イメージの /licenses/frontend に入れる）
 COPY backend/docker/collect-npm-licenses.sh /collect-npm-licenses.sh
@@ -12,9 +15,9 @@ RUN sh /collect-npm-licenses.sh /lic-frontend
 
 FROM nginx:1.27-alpine
 LABEL org.opencontainers.image.title="fnl-web" \
-      org.opencontainers.image.description="Free-Networking-labs の画面と入口（nginx）" \
+      org.opencontainers.image.description="FreeNetworkLab の画面と入口（nginx）" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="https://github.com/FreeNetworkLab/Free-Networking-labs" \
+      org.opencontainers.image.source="https://github.com/FreeNetworkLab/FreeNetworkLab" \
       org.opencontainers.image.documentation="含まれるソフトのライセンスは、イメージの /licenses を参照"
 RUN apk add --no-cache openssl
 COPY backend/nginx/fnl.conf /etc/nginx/conf.d/default.conf

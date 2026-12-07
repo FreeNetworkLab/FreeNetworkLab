@@ -27,6 +27,8 @@ import { getLabDisplayName, isSafeLabName, labTitleKey, rememberLabDisplayName, 
 import { readLabTitle, serializeAnnotations } from '../utils/annotations'
 import { fetchRemoteState, type RemoteState } from '../utils/remoteSync'
 import { mergeTopology } from '../utils/topologyMerge'
+import { load as loadYaml } from 'js-yaml'
+import { embedConfigs, extractConfigs } from '../utils/yamlConfig'
 import ShareButton from './ShareButton'
 import { getLabVersion, watchLab, type VersionEvent } from '../api/collabClient'
 import {
@@ -45,11 +47,13 @@ import SnapshotDialog from './SnapshotDialog'
 import { NodeRuntimeContext, type NodeRunStatus } from './nodeRuntimeContext'
 import {
   applyLinkConditions,
+  createLabFromParts,
   createLabFromSnapshot,
   createLabSnapshot,
   errorMessage,
   listLabNames,
   loadLabSnapshot,
+  readNodeConfigs,
   restoreNodeConfigs,
   freshNodesOf,
   newLinkRuntimeState,
@@ -1269,9 +1273,34 @@ function TopologyEditorInner() {
       await enqueue(syncOnce) // 編集直後でも最新の内容を出す
       const yamlText = await getLabTopologyYaml(savedLabName)
       const annotationsText = await getLabAnnotations(savedLabName).catch(() => null)
-      downloadTextFile(`${savedLabName}.clab.yml`, yamlText)
-      if (annotationsText) downloadTextFile(`${savedLabName}.clab.yml.annotations.json`, annotationsText)
+      // 座標・注釈は YAML の `x-fnl` に入れ、ファイルを分けない（設定は空）
+      downloadTextFile(`${savedLabName}.clab.yml`, annotationsText ? embedConfigs(yamlText, {}, annotationsText) : yamlText)
       setExportStatus({ kind: 'idle' })
+    } catch (e) {
+      const message = e instanceof ApiError || e instanceof Error ? e.message : 'エクスポートに失敗しました'
+      setExportStatus({ kind: 'error', message })
+    }
+  }, [savedLabName, enqueue, syncOnce])
+
+  // 設定つきでエクスポートする（2026-12-07）。動いているノードの設定を読んで、YAMLの `x-fnl` に入れる。
+  // 停止中のラボは設定を読めないので、図だけになる（その旨を知らせる）
+  const onExportWithConfigs = useCallback(async () => {
+    if (!savedLabName) return
+    setExportStatus({ kind: 'exporting' })
+    try {
+      await enqueue(syncOnce)
+      const yamlText = await getLabTopologyYaml(savedLabName)
+      const annotationsText = await getLabAnnotations(savedLabName).catch(() => null)
+      const parsed = parseImportedTopology(yamlText, annotationsText)
+      const built = buildTopologyContent(parsed.nodes, parsed.edges, savedLabName)
+      const { configs, skipped } = await readNodeConfigs(savedLabName, built)
+      downloadTextFile(`${savedLabName}.fnl.yml`, embedConfigs(yamlText, configs, annotationsText))
+      setExportStatus({ kind: 'idle' })
+      if (Object.keys(configs).length === 0) {
+        window.alert('設定は入っていません（ラボが停止中か、設定を読めませんでした）。起動してから、もう一度書き出してください。')
+      } else if (skipped.length > 0) {
+        window.alert(`次のノードの設定は読めませんでした：${skipped.join('、')}`)
+      }
     } catch (e) {
       const message = e instanceof ApiError || e instanceof Error ? e.message : 'エクスポートに失敗しました'
       setExportStatus({ kind: 'error', message })
@@ -1735,6 +1764,8 @@ function TopologyEditorInner() {
   // 使い始められるようにする。読み込むだけでdeployはしない（ユーザーが確認してから
   // 自分のアカウントでdeployする）
   const importInputRef = useRef<HTMLInputElement>(null)
+  const [exportDialogOpen, setExportDialogOpen] = useState(false)
+  const [exportWithConfigs, setExportWithConfigs] = useState(true)
   const onImportFiles = useCallback(async (files: FileList | null) => {
     if (!files || files.length === 0) return
     const fileList = Array.from(files)
@@ -1747,9 +1778,34 @@ function TopologyEditorInner() {
     try {
       const yamlText = await yamlFile.text()
       const annotationsText = annotationsFile ? await annotationsFile.text() : null
+      // 設定つきYAML（x-fnl）：新しいラボを作って起動し、設定を書き戻す。設定の無いYAMLは、これまでどおり図だけを読み込む
+      const withConfigs = extractConfigs(yamlText)
+      if (withConfigs && Object.keys(withConfigs.configs).length > 0) {
+        const names = Object.keys(withConfigs.configs)
+        const lines = [
+          `このYAMLには、${names.length}台のノードの設定が入っています（${names.join('、')}）。`,
+          '・新しいラボを作って起動し、設定を書き戻して再起動します（少し時間がかかります）',
+          ...(withConfigs.dropped.length > 0 ? [`・読み込めない設定は除きます：${withConfigs.dropped.join('、')}`] : []),
+          '',
+          'よろしいですか？',
+        ]
+        if (!window.confirm(lines.join('\n'))) return
+        const doc = loadYaml(withConfigs.yaml) as { name?: string } | null
+        const result = await createLabFromParts(
+          { yaml: withConfigs.yaml, annotations: annotationsText ?? withConfigs.annotations ?? JSON.stringify({ version: 2, positions: {}, extraNodes: [] }), configs: withConfigs.configs },
+          useAuthStore.getState().username,
+          doc?.name?.trim() || yamlFile.name.replace(/\.fnl\.ya?ml$|\.ya?ml$/i, '') || '無題',
+          (message) => setSyncStatus({ kind: 'busy', message }),
+        )
+        setSyncStatus({ kind: 'ok', message: `「${result.title}」を作りました` })
+        if (result.failures.length > 0) window.alert(`「${result.title}」を作りました。一部できなかったこと：\n${result.failures.join('\n')}`)
+        useUiStore.getState().openEditor({ mode: 'edit', labName: result.labName })
+        return
+      }
+      // 図だけの設定つき形式（x-fnl に座標だけ）は、x-fnl を除いた YAML と、中の座標で読む
       const { nodes: importedNodes, edges: importedEdges, counters: importedCounters } = parseImportedTopology(
-        yamlText,
-        annotationsText,
+        withConfigs ? withConfigs.yaml : yamlText,
+        annotationsText ?? withConfigs?.annotations ?? null,
       )
       setNodes(importedNodes)
       setEdges(importedEdges)
@@ -1907,14 +1963,14 @@ function TopologyEditorInner() {
           </button>
           <button
             className="btn-icon btn-icon--labeled"
-            onClick={onExport}
+            onClick={() => setExportDialogOpen(true)}
             disabled={!savedLabName || exportStatus.kind === 'exporting'}
             aria-label={exportStatus.kind === 'exporting' ? 'エクスポート中' : 'エクスポート'}
             title={
               exportStatus.kind === 'exporting'
                 ? 'エクスポート中...'
                 : savedLabName
-                  ? 'エクスポート：保存済みのYAML（＋annotations）をダウンロードします'
+                  ? 'エクスポート：YAMLをダウンロードします（図だけ／設定つきを選べます）'
                   : 'エクスポート：ノードを置くと保存され、使えるようになります'
             }
           >
@@ -2047,6 +2103,35 @@ function TopologyEditorInner() {
               {captureStatus.message}
             </div>
           )}
+
+        {exportDialogOpen && (
+          <div className="topology-editor__modal-overlay" onClick={() => setExportDialogOpen(false)}>
+            <div className="topology-editor__modal" onClick={(e) => e.stopPropagation()}>
+              <h3>エクスポート</h3>
+              <label style={{ display: 'block', margin: '8px 0' }}>
+                <input type="radio" name="export-kind" checked={exportWithConfigs} onChange={() => setExportWithConfigs(true)} /> 設定つき（図・座標・各ノードの設定を、YAML 1つに入れます。インポートすると設定ごと再現できます）
+              </label>
+              <label style={{ display: 'block', margin: '8px 0' }}>
+                <input type="radio" name="export-kind" checked={!exportWithConfigs} onChange={() => setExportWithConfigs(false)} /> 図だけ（図と座標を、YAML 1つに入れます。設定は入れません）
+              </label>
+              {exportWithConfigs && runState.kind !== 'running' && (
+                <div className="topology-editor__modal-warn">ラボが動いていないので、設定は読めません（図だけになります）。起動してから書き出してください。</div>
+              )}
+              <div className="topology-editor__modal-actions">
+                <button onClick={() => setExportDialogOpen(false)}>キャンセル</button>
+                <button
+                  className="btn-primary"
+                  onClick={() => {
+                    setExportDialogOpen(false)
+                    void (exportWithConfigs ? onExportWithConfigs() : onExport())
+                  }}
+                >
+                  エクスポート
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
           {snapshotOpen && savedLabName && (
             <SnapshotDialog

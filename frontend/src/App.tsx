@@ -38,6 +38,7 @@ function readInitialTheme(): Theme {
 
 function App() {
   const view = useUiStore((s) => s.view)
+  const editorTarget = useUiStore((s) => s.editorTarget)
   const setView = useUiStore((s) => s.setView)
   const consolePanelDocked = useUiStore((s) => s.consolePanelDocked)
   const consolePanelWidth = useUiStore((s) => s.consolePanelWidth)
@@ -245,7 +246,8 @@ function App() {
       <div className="app-content">
         {view === 'home' && !editing && <Home />}
         {view === 'admin' && isAdmin && <AdminUsers />}
-        {view === 'editor' && <TopologyEditor />}
+        {/* 対象のラボが変わる時（設定つきYAMLのインポートで新規→編集に切り替わる時など）は、作り直して読み込み直す */}
+        {view === 'editor' && <TopologyEditor key={editorTarget.mode === 'edit' ? `edit:${editorTarget.labName}` : 'new'} />}
         {/* ConsolePane（xterm.js＋WebSocket接続を持つ）はApp直下にこの1箇所だけマウントする。
             トポロジエディタ側にもう1つ同じConsolePaneをマウントすると同じセッションへの接続が
             二重に張られてしまい片方が無反応になる不具合になっていたため（2026-09-29修正）、

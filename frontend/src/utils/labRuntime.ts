@@ -480,6 +480,18 @@ export async function loadLabSnapshot(entry: SnapshotEntry): Promise<{ yaml: str
   return { yaml, annotations: stripSnapshotMeta(annotations) }
 }
 
+const RESTART_BUSY_RETRIES = 20
+async function restartCall<T>(call: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call()
+    } catch (e) {
+      if (attempt >= RESTART_BUSY_RETRIES || !/busy/i.test(errorMessage(e, ''))) throw e
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+    }
+  }
+}
+
 // 動いているノードに、スナップショットの設定を書き戻して再起動する（実機の電源を入れ直すのと同じ。
 // ルーターはfrr.conf、スイッチはstartup.json→running.jsonを起動時に読む）。
 // 設定を取れなかったノード（meta.configsに無いもの）には触らない。戻したノードのclabNameを返す
@@ -491,17 +503,28 @@ export async function restoreNodeConfigs(
   const targets = Object.entries(configs).filter(([name]) => running.has(name))
   const restored: string[] = []
   const failures: string[] = []
-  await Promise.all(
+  // 書き込みは同時でよい。再起動はラボごとに1つずつしか受け付けられない
+  // （同時だと「Lab 'x' is busy with restart operation.」で断られる）ので、順番に呼び、重なれば待って呼び直す
+  const written = await Promise.all(
     targets.map(async ([name, config]) => {
       try {
         assertExecOk(await execInLab(labName, name, buildWriteConfigCommand(config.kind, config.text)), '設定を書き戻せませんでした')
-        await restartNode(labName, name)
-        restored.push(name)
+        return name
       } catch (e) {
         failures.push(`${name}: ${errorMessage(e, '設定を戻せませんでした')}`)
+        return null
       }
     }),
   )
+  for (const name of written) {
+    if (!name) continue
+    try {
+      await restartCall(() => restartNode(labName, name))
+      restored.push(name)
+    } catch (e) {
+      failures.push(`${name}: ${errorMessage(e, '設定を戻せませんでした')}`)
+    }
+  }
   return { restored, failures }
 }
 
@@ -515,22 +538,34 @@ export async function createLabFromSnapshot(
   baseTitle: string,
   onProgress: (message: string) => void,
 ): Promise<{ labName: string; title: string; failures: string[] }> {
+  onProgress('新しいラボを作っています...')
+  const snap = await loadLabSnapshot(entry)
+  return createLabFromParts({ yaml: snap.yaml, annotations: snap.annotations, configs: entry.meta.configs }, username, `${baseTitle}のコピー`, onProgress)
+}
+
+// YAML・annotations・設定から、新しいラボを作る（スナップショットから開く・設定つきYAMLのインポートの共通部分）。
+// 表示名は title（重なれば(2)(3)…）。設定があれば、起動して書き戻し、再起動する
+export async function createLabFromParts(
+  parts: { yaml: string; annotations: string; configs: Record<string, NodeConfig> },
+  username: string | null,
+  wantedTitle: string,
+  onProgress: (message: string) => void,
+): Promise<{ labName: string; title: string; failures: string[] }> {
   const { ids, titles } = await listLabNames()
-  let title = `${baseTitle}のコピー`
-  for (let n = 2; ids.has(toSafeLabName(title, username)) || titles.has(labTitleKey(title)); n++) title = `${baseTitle}のコピー(${n})`
+  let title = wantedTitle
+  for (let n = 2; ids.has(toSafeLabName(title, username)) || titles.has(labTitleKey(title)); n++) title = `${wantedTitle}(${n})`
   const labName = toSafeLabName(title, username)
 
   onProgress('新しいラボを作っています...')
-  const snap = await loadLabSnapshot(entry)
-  const doc = loadYaml(snap.yaml) as { name?: string }
+  const doc = loadYaml(parts.yaml) as { name?: string }
   doc.name = labName
-  const annotations = { ...(JSON.parse(snap.annotations) as Record<string, unknown>), title }
+  const annotations = { ...(JSON.parse(parts.annotations) as Record<string, unknown>), title }
   await putLabTopologyYaml(labName, dumpYaml(doc, { lineWidth: -1 }))
   await putLabAnnotations(labName, JSON.stringify(annotations))
   rememberLabDisplayName(labName, title)
 
   const failures: string[] = []
-  const configs = entry.meta.configs
+  const configs = parts.configs
   if (Object.keys(configs).length === 0) return { labName, title, failures }
 
   onProgress('ラボを起動しています...')

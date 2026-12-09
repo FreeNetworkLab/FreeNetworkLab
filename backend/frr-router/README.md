@@ -24,7 +24,7 @@ int eth1.10
 ## ビルド
 
 ```sh
-docker build -f backend/frr-router/Dockerfile -t fnl/frr:6 .   # リポジトリのルートで
+docker build -f backend/frr-router/Dockerfile -t fnl/frr:7 .   # リポジトリのルートで
 ```
 
 ## LLDP/CDP（`fnl/frr:3`、2026-10-14〜）

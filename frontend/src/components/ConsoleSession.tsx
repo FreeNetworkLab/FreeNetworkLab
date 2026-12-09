@@ -23,6 +23,15 @@ const AUTO_COMMAND_DELAY_MS = 400
 
 type Status = 'connecting' | 'connected' | 'closed' | 'error'
 
+// clab-api-server の端末は、列 40・行 12 より小さい大きさを受け付けず、既定の 120×36 に戻る（2026-12-09 実機確認）。
+// 画面が狭くても、これ未満には縮めない（はみ出した分は横にスクロールする）。
+const MIN_COLS = 40
+const MIN_ROWS = 12
+function fitTerminal(term: Terminal, fitAddon: FitAddon) {
+  fitAddon.fit()
+  if (term.cols < MIN_COLS || term.rows < MIN_ROWS) term.resize(Math.max(term.cols, MIN_COLS), Math.max(term.rows, MIN_ROWS))
+}
+
 interface Props {
   labName: string
   nodeName: string
@@ -68,7 +77,7 @@ export default function ConsoleSession({ labName, nodeName, visible, autoCommand
       try {
         // api-contract.md 2.5: nodeNameは短い名前ではなくコンテナのフルネームを渡す
         const containerName = `clab-${labName}-${nodeName}`
-        const session = await createTerminalSession(labName, containerName)
+        const session = await createTerminalSession(labName, containerName, { cols: term.cols, rows: term.rows })
         const token = getAuthToken()
         if (!token) throw new Error('ログインしていません')
         if (connectionTokenRef.current !== myToken) return // 途中で再接続/アンマウントされた
@@ -88,6 +97,8 @@ export default function ConsoleSession({ labName, nodeName, visible, autoCommand
           if (msg.type === 'ready') {
             setStatus('connected')
             term.writeln(`[connected to ${labName}/${nodeName}]`)
+            // 接続するまでの間に画面の大きさが変わっていても、サーバー側の端末をいまの大きさに合わせる
+            socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
           } else if (msg.type === 'output') {
             // api-contract.md 2.5: サーバー→クライアントの出力はbase64
             term.write(atob(msg.data))
@@ -123,7 +134,19 @@ export default function ConsoleSession({ labName, nodeName, visible, autoCommand
             socket.send(JSON.stringify({ type: 'input', data }))
           }
         })
-        onDataDisposableRef.current = onDataDisposable
+        // 画面の大きさが変わったら（縦画面への切り替え・ウィンドウの変更）、サーバー側の端末にも伝える。
+        // 伝えないと、サーバー側は 80 列のつもりで行を描き直し、狭い画面で表示が崩れる
+        const onResizeDisposable = term.onResize(({ cols, rows }) => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'resize', cols, rows }))
+          }
+        })
+        onDataDisposableRef.current = {
+          dispose: () => {
+            onDataDisposable.dispose()
+            onResizeDisposable.dispose()
+          },
+        }
       } catch (e) {
         if (connectionTokenRef.current !== myToken) return
         setStatus('error')
@@ -148,11 +171,11 @@ export default function ConsoleSession({ labName, nodeName, visible, autoCommand
     const fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     term.open(containerRef.current)
-    fitAddon.fit()
+    fitTerminal(term, fitAddon)
     termRef.current = term
     fitAddonRef.current = fitAddon
 
-    const handleResize = () => fitAddon.fit()
+    const handleResize = () => fitTerminal(term, fitAddon)
     window.addEventListener('resize', handleResize)
 
     connect()
@@ -175,7 +198,7 @@ export default function ConsoleSession({ labName, nodeName, visible, autoCommand
   useEffect(() => {
     if (!visible) return
     const term = termRef.current
-    fitAddonRef.current?.fit()
+    if (term && fitAddonRef.current) fitTerminal(term, fitAddonRef.current)
     if (term) term.refresh(0, term.rows - 1)
   }, [visible])
 

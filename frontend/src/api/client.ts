@@ -216,7 +216,7 @@ export function getLabs() {
 export interface TopologyContent {
   name: string
   topology: {
-    nodes: Record<string, { kind: string; image?: string; privileged?: boolean; 'cap-add'?: string[]; binds?: string[] }>
+    nodes: Record<string, { kind: string; image?: string; privileged?: boolean; 'cap-add'?: string[]; binds?: string[]; sysctls?: Record<string, number> }>
     links: { endpoints: [string, string] }[]
   }
 }
@@ -361,10 +361,12 @@ export interface TerminalSessionInfo {
   expiresAt: string
 }
 
-export function createTerminalSession(labName: string, containerName: string) {
+// cols・rows は、画面の端末（xterm.js）の大きさ。サーバー側の端末が 80 列のままだと、画面が狭い（縦画面など）時に、
+// vtysh など行を描き直すコマンドの表示が崩れる（2026-12-09）。
+export function createTerminalSession(labName: string, containerName: string, size?: { cols: number; rows: number }) {
   return request<TerminalSessionInfo>(
     `/api/v1/labs/${encodeURIComponent(labName)}/nodes/${encodeURIComponent(containerName)}/terminal-sessions`,
-    { method: 'POST', body: JSON.stringify({ protocol: 'shell', cols: 80, rows: 24 }) },
+    { method: 'POST', body: JSON.stringify({ protocol: 'shell', cols: size?.cols ?? 80, rows: size?.rows ?? 24 }) },
   )
 }
 

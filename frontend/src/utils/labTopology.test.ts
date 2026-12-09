@@ -260,7 +260,15 @@ describe('L3スイッチ（2026-10-21）', () => {
       privileged: false,
       'cap-add': ['NET_ADMIN', 'NET_RAW', 'SYS_ADMIN'],
       binds: ['switch-config/l3sw-1:/etc/fnl-switch'],
+      sysctls: { 'net.ipv6.conf.all.forwarding': 1 },
     })
+  })
+
+  it('ルーターと L3 スイッチは IPv6 の転送を起動時に有効にし、PC・L2スイッチには付けない', () => {
+    const nodes = built.topologyContent.topology.nodes
+    expect(nodes['router-1'].sysctls).toEqual({ 'net.ipv6.conf.all.forwarding': 1 })
+    expect(nodes['l3sw-1'].sysctls).toEqual({ 'net.ipv6.conf.all.forwarding': 1 })
+    expect(Object.entries(nodes).filter(([k]) => /^(pc|l2sw)/.test(k)).every(([, v]) => v.sysctls === undefined)).toBe(true)
   })
 
   it('スイッチとして扱う（設定の保存先の用意・設定の保存・初期化の対象）', () => {

@@ -8,9 +8,11 @@
 #   fnl/frr:6（2026-12-08）：NAT と DHCP サーバー（vtysh の包み fnl-vtysh、fnl-rt-agent。nftables・conntrack・dnsmasq）。
 #                           本物の vtysh は /usr/bin/vtysh.real に移す。NAT・DHCP の中身は L3 スイッチと共通（backend/l2switch/nat.py・dhcp.py・acl.py）
 #   fnl/frr:6 に、IPsec（crypto isakmp / ipsec / map。strongSwan の charon を、設定がある時だけ起動。ipsec.py）も含める（2026-12-08）
+#   fnl/frr:7（2026-12-10）：コンソールの貼り付けの修正（fnl_pty.py）。複数行の貼り付けで、こちらの独自コマンドが本物に渡って Unknown command になる不具合と、
+#                           画面の幅で折り返す長い行で、いまの行を取り違える不具合を直す。端末の幅の変更も追う
 #   bypass-lan は外してある（同じセグメントの相手との通信が暗号化されなくなるため。docs/ipsec-spike.md）
 #
-#   docker build -f backend/frr-router/Dockerfile -t fnl/frr:6 .      ← リポジトリのルートで
+#   docker build -f backend/frr-router/Dockerfile -t fnl/frr:7 .      ← リポジトリのルートで
 FROM quay.io/frrouting/frr:10.2.1
 RUN apk add --no-cache lldpd nftables conntrack-tools dnsmasq strongswan \
  && printf 'bypass-lan {\n  load = no\n}\n' > /etc/strongswan.d/charon/bypass-lan.conf

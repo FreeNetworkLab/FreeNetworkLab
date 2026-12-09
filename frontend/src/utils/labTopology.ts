@@ -62,6 +62,14 @@ export const CONTAINER_CAPABILITIES: Partial<Record<PaletteNodeKind, { privilege
   server: { privileged: false, capAdd: ['NET_ADMIN'] },
 }
 
+// ルーター・L3スイッチは IPv6 の転送を、起動時に有効にする（2026-12-09）。コンテナの中の /proc/sys は読み取り専用で、
+// 起動したあとに書けない（FRR の `ipv6 forwarding` も効かない）。IPv4 の転送は、ホストの値を引き継ぐので要らないが、
+// IPv6 は引き継がず 0 のままで、ルーターを越える IPv6 の通信が通らなかった（router-ipv6-spike.sh で確認）。
+export const CONTAINER_SYSCTLS: Partial<Record<PaletteNodeKind, Record<string, number>>> = {
+  router: { 'net.ipv6.conf.all.forwarding': 1 },
+  'l3-switch': { 'net.ipv6.conf.all.forwarding': 1 },
+}
+
 // コンテナを持つノードか。L2スイッチは2026-10-13からコンテナになったが、それ以前に作られた
 // ラボを開いた直後はまだホストのOVS（ovs-bridge kind）のままでコンテナが無い
 // （次にdeployした時点でコンテナのスイッチに置き換わる。buildTopologyContent参照）
@@ -225,6 +233,7 @@ export function buildTopologyContent(
       kind: kindConfig.clabKind,
       ...(kindConfig.image ? { image: kindConfig.image } : {}),
       ...(caps ? { privileged: caps.privileged, 'cap-add': caps.capAdd } : {}),
+      ...(CONTAINER_SYSCTLS[data.kind] ? { sysctls: CONTAINER_SYSCTLS[data.kind] } : {}),
       ...(binds ? { binds } : {}),
     }
     if (isSwitchKind(data.kind)) switchOriginalIds[clabName] = node.id

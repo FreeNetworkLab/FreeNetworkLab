@@ -189,6 +189,7 @@
   flex: 1;
   min-height: 0;
   padding: 6px 10px;
+  overflow-x: auto; /* 最小の列数（40）より画面が狭い時は、横にスクロールする */
 }
 
 /* xterm.cssが.xterm-viewportの背景を黒(#000)で塗るので、透明にして親の--term-bgを見せる */

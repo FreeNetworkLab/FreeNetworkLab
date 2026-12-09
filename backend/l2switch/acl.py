@@ -230,7 +230,8 @@ def chain_name(name, used):
     return cand
 
 
-def nft_rule(kind, name, seq, entry):
+def nft_conditions(kind, entry):
+    """ACLの1行の、nftablesの条件（['ip protocol icmp', 'ip saddr …', …]）。NATの対象の選び方（ip nat … list）も使う"""
     e = entry_from_text(kind, entry['text'])
     conds = []
     if e['proto'] == 'icmp':
@@ -245,7 +246,12 @@ def nft_rule(kind, name, seq, entry):
         conds.append(f'icmp type {ICMP_TYPES[e["icmp"]]}')
     if e['established']:
         conds.append('tcp flags & (ack | rst) != 0')
-    verdict = 'return' if e['action'] == 'permit' else 'drop'
+    return conds, e['action']
+
+
+def nft_rule(kind, name, seq, entry):
+    conds, action = nft_conditions(kind, entry)
+    verdict = 'return' if action == 'permit' else 'drop'
     return ' '.join(conds + ['counter', verdict, f'comment "{name} {seq}"'])
 
 

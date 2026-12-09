@@ -2895,6 +2895,23 @@ KEYWORD_HELP = {
     'port-security': 'Security related command', 'maximum': 'Max secure addresses', 'violation': 'Security violation mode',
     'protect': 'Security violation protect mode', 'restrict': 'Security violation restrict mode',
     'mac-address': 'Secure mac address', 'sticky': 'Configure dynamic secure addresses as sticky',
+    'nat': 'NAT (address translation) information and settings', 'pool': 'Define pool of addresses', 'inside': 'Inside address translation',
+    'outside': 'Outside address translation', 'source': 'Source address translation', 'translations': 'Translation Entries',
+    'translation': 'Translation Entries', 'statistics': 'Translation statistics', 'overload': 'Overload an address translation',
+    'dhcp': 'Configure DHCP server and relay parameters', 'excluded-address': 'Prevent DHCP from assigning certain addresses', 'binding': 'DHCP address bindings',
+    'crypto': 'Encryption module', 'isakmp': 'IPsec ISAKMP', 'ipsec': 'Configure IPsec policy', 'map': 'Enter a crypto map', 'policy': 'Set policy for an ISAKMP protection suite',
+    'transform-set': 'Define transform and settings', 'profile': 'Define an IPsec profile', 'sa': 'Security association',
+    'tunnel': 'Tunnel interface / protocol-over-protocol tunneling', 'protection': 'Tunnel protection', 'destination': 'destination of tunnel',
+    'ikev2': 'IKEv2 configuration', 'proposal': 'IKEv2 proposal', 'keyring': 'IKEv2 keyring', 'peer': 'Specify a peer', 'pre-shared-key': 'Specify the pre-shared key',
+    'pki': 'Public Key components', 'trustpoint': 'Define a trustpoint (CA and certificate)', 'authenticate': 'Get the CA certificate',
+    'enroll': 'Request a certificate from the CA', 'generate': 'Generate new keys', 'zeroize': 'Remove keys', 'rsa': 'Generate RSA keys',
+    'label': 'Name of the key pair', 'modulus': 'Key size in bits', 'trustpoints': 'Trustpoints', 'certificates': 'Certificates',
+    'mypubkey': 'Show the public part of my keys', 'enrollment': 'Enrollment parameters', 'url': 'URL of the CA (http://A.B.C.D)',
+    'subject-name': 'Subject name of the certificate', 'rsakeypair': 'RSA key pair to use', 'revocation-check': 'Revocation checking',
+    'issuer-name': 'CA issuer name', 'grant': 'Grant requests', 'certificate': 'Certificates',
+    'rsa-sig': 'Rivest-Shamir-Adleman Signature',
+    'integrity': 'Integrity hash algorithm', 'aggressive-mode': 'Aggressive mode settings', 'match': 'Match values', 'identity': 'Identity',
+    'default-router': 'Default routers', 'dns-server': 'DNS servers', 'domain-name': 'Domain name', 'lease': 'Address lease time', 'network': 'Network number and mask',
 }
 
 
@@ -2954,7 +2971,7 @@ def walk(root, tokens):
     return node, args
 
 
-SUB_MODES = ('interface', 'vlan', 'mst', 'svi', 'line', 'router', 'route-map', 'acl-std', 'acl-ext', 'radius-server')  # router＝router ospf等（プラグイン l3.py、FRRに渡す）
+SUB_MODES = ('interface', 'vlan', 'mst', 'svi', 'line', 'router', 'route-map', 'acl-std', 'acl-ext', 'radius-server', 'dhcp', 'isakmp', 'transform', 'cmap', 'ipprofile', 'tunnel', 'ikev2-proposal', 'ikev2-policy', 'ikev2-keyring', 'ikev2-peer', 'ikev2-profile', 'isakmp-peer', 'pki-trustpoint', 'pki-server')  # router＝router ospf等（プラグイン l3.py、FRRに渡す）
 
 
 def filter_output(lines, kind, pattern):
@@ -4085,7 +4102,9 @@ class Cli:
         host = self.cfg()['hostname']
         return {'exec': f'{host}#', 'config': f'{host}(config)#', 'interface': f'{host}(config-if)#',
                 'vlan': f'{host}(config-vlan)#', 'mst': f'{host}(config-mst)#', 'svi': f'{host}(config-if)#',
-                'line': f'{host}(config-line)#', 'router': f'{host}(config-router)#', 'route-map': f'{host}(config-route-map)#', 'acl-std': f'{host}(config-std-nacl)#', 'acl-ext': f'{host}(config-ext-nacl)#', 'radius-server': f'{host}(config-radius-server)#', 'user': f'{host}>'}[self.mode]
+                'line': f'{host}(config-line)#', 'router': f'{host}(config-router)#', 'route-map': f'{host}(config-route-map)#', 'acl-std': f'{host}(config-std-nacl)#', 'acl-ext': f'{host}(config-ext-nacl)#', 'radius-server': f'{host}(config-radius-server)#', 'dhcp': f'{host}(dhcp-config)#', 'isakmp': f'{host}(config-isakmp)#', 'transform': f'{host}(cfg-crypto-trans)#', 'cmap': f'{host}(config-crypto-map)#', 'ipprofile': f'{host}(ipsec-profile)#', 'tunnel': f'{host}(config-if)#', 'ikev2-proposal': f'{host}(config-ikev2-proposal)#', 'ikev2-policy': f'{host}(config-ikev2-policy)#',
+                'ikev2-keyring': f'{host}(config-ikev2-keyring)#', 'ikev2-peer': f'{host}(config-ikev2-keyring-peer)#', 'ikev2-profile': f'{host}(config-ikev2-profile)#',
+                'isakmp-peer': f'{host}(config-isakmp-peer)#', 'pki-trustpoint': f'{host}(ca-trustpoint)#', 'pki-server': f'{host}(cs-server)#', 'user': f'{host}>'}[self.mode]
 
     def execute(self, line):
         # Ciscoと同じく「show ... | include 正規表現」等で出力を絞る（include / exclude / begin / section）

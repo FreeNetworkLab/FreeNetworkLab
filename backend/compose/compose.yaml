@@ -73,9 +73,9 @@ services:
     environment:
       FNL_REGISTRY: "${FNL_REGISTRY:-ghcr.io/freenetworklab}"
       # frontend/src/types/lab.ts のタグと合わせる（tools/check-image-tags.sh が確かめる）
-      FNL_FRR_TAG: "${FNL_FRR_TAG:-5}"
-      FNL_L2_TAG: "${FNL_L2_TAG:-15}"
-      FNL_L3_TAG: "${FNL_L3_TAG:-12}"
+      FNL_FRR_TAG: "${FNL_FRR_TAG:-6}"
+      FNL_L2_TAG: "${FNL_L2_TAG:-16}"
+      FNL_L3_TAG: "${FNL_L3_TAG:-13}"
       FNL_PC_TAG: "${FNL_PC_TAG:-3}"
       FNL_RADIUS_TAG: "${FNL_RADIUS_TAG:-2}"
       FNL_SERVER_TAG: "${FNL_SERVER_TAG:-2}"

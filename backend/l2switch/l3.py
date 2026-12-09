@@ -29,10 +29,15 @@ import subprocess
 import time
 
 import acl
+import dhcp
+import ipsec
+import nat
 
 FRR_DAEMONS = '/etc/frr/daemons'
 FRR_CONF = '/etc/frr/frr.conf'
 FRR_VTYSH_CONF = '/etc/frr/vtysh.conf'
+DHCP_CONF = '/run/fnl-dhcp.conf'
+DHCP_LEASES = '/run/fnl-dhcp.leases'
 FRR_INIT = '/usr/lib/frr/frrinit.sh'
 NFT_TABLE = 'fnl_l3'
 ROUTE_CHECK_SEC = 5
@@ -351,6 +356,12 @@ class L3Plugin:
         self.forward_state = None
         self.dhcp_state = None
         self.acl_state = None
+        self.nat_state = None
+        self.nat_aliases = set()
+        self.dnsmasq_conf = None
+        self.charon = ipsec.Charon()
+        self.pki_server = ipsec.PkiServer()
+        self.tunnel_devs = {}
         self.last_route_check = 0.0
         self.frr_started = 0.0
 
@@ -400,8 +411,12 @@ class L3Plugin:
             out.append(f'ip route {net.network_address} {net.netmask} {r["nh"]}')
         out = out + ['!'] if out else []
         out += self.acl_lines(cfg)
+        out += nat.config_lines(cfg.get('nat', {}), self.nat_iface_name)
+        out += dhcp.config_lines(cfg.get('dhcp', {}))
+        out += ipsec.config_lines(cfg.get('ipsec', {}))
+        out += self.tunnel_lines(cfg)
         # interface vlan N と ルーテッドポートの塊は、swcliの interface の下に出すので、ここでは出さない
-        shown = {f'vlan{v}' for v in self.sw.svi_ids(cfg)} | self.routed_ports(cfg)
+        shown = {f'vlan{v}' for v in self.sw.svi_ids(cfg)} | self.routed_ports(cfg) | {f'tunnel{n}' for n in cfg.get('tunnels', {})}
         run_kind = None  # 1行だけの設定（ip prefix-list …）は、Ciscoと同じく続けて出す
         for stanza in split_stanzas(cfg.get('frr', [])):
             if stanza[0].startswith('interface ') and stanza[0].split(None, 1)[1] in shown:
@@ -416,10 +431,33 @@ class L3Plugin:
             head = 'router ospf 1' if stanza[0] == 'router ospf' else stanza[0]
             words = stanza[0].split()
             proto = words[1] if words[0] == 'router' and len(words) > 1 else None
-            out += [head] + [display_line(x, proto) for x in stanza[1:]] + ['!']
+            out += [head] + [display_line(x, proto) for x in stanza[1:] if not (proto == 'bgp' and x.strip() == 'no bgp ebgp-requires-policy')] + ['!']
         if run_kind:
             out.append('!')
         return out
+
+    def tunnel_lines(self, cfg):
+        """interface Tunnel N の塊（swcli の interface の下ではなく、ここで出す）"""
+        out = []
+        for n in sorted(cfg.get('tunnels', {}), key=int):
+            t = cfg['tunnels'][n]
+            out.append(f'interface Tunnel{n}')
+            if t.get('address'):
+                ip, prefix = t['address'].split('/')
+                out.append(f' ip address {ip} {self.sw.prefix_to_mask(int(prefix))}')
+            else:
+                out.append(' no ip address')
+            out += ipsec.tunnel_lines(t.get('tunnel', {}))
+            out += self.interface_extra_lines(cfg, f'tunnel{n}')
+            if t.get('shutdown'):
+                out.append(' shutdown')
+            out.append('!')
+        return out
+
+    @staticmethod
+    def tunnel_view(cfg):
+        """ipsec.tunnel_specs に渡す形（デバイス名 → {'tunnel': …}）"""
+        return {f'tunnel{n}': {'tunnel': t.get('tunnel', {})} for n, t in cfg.get('tunnels', {}).items()}
 
     @staticmethod
     def holder_of(cfg, dev):
@@ -470,6 +508,10 @@ class L3Plugin:
             name = self.holder_of(cfg, dev).get('acl_' + direction)
             if name:
                 lines.append(f' ip access-group {name} {direction}')
+        if self.holder_of(cfg, dev).get('nat'):
+            lines.append(f' ip nat {self.holder_of(cfg, dev)["nat"]}')
+        if self.holder_of(cfg, dev).get('crypto_map'):
+            lines.append(f' crypto map {self.holder_of(cfg, dev)["crypto_map"]}')
         lines += [f' ip helper-address {h}' for h in self.helpers_of(cfg, dev)]
         for vrid, ent in sorted(cfg.get('vrrp_tracks', {}).get(dev, {}).items(), key=lambda kv: int(kv[0])):
             for tid, dec in sorted(ent.get('tracks', {}).items(), key=lambda kv: int(kv[0])):
@@ -614,7 +656,11 @@ class L3Plugin:
         def enter_router(proto):
             def fn(a):
                 head = f'router {proto}' + (f' {a[0]}' if proto == 'bgp' and a else '')
+                is_new = not any(st[0] == head for st in split_stanzas(cli.cfg().get('frr', [])))
                 if self.run_config(cli, [], head):
+                    if proto == 'bgp' and is_new:
+                        # Cisco の eBGP は、route-map が無くても経路を交換する。FRR 10 の既定は交換しない（(Policy)）ので、作る時に外す（running-config には出さない）
+                        self.run_config(cli, [head], 'no bgp ebgp-requires-policy')
                     cli.mode = 'router'
                     cli.frr_router = head
                     cli.frr_af = None
@@ -685,6 +731,8 @@ class L3Plugin:
         def iface_device():
             if cli.mode == 'svi':
                 return f'vlan{cli.svi}'
+            if cli.mode == 'tunnel':
+                return f'tunnel{cli.tunnel_id}'
             name = single_port()
             if name is None:
                 return None
@@ -970,6 +1018,105 @@ class L3Plugin:
 
             cli.modify(change)
 
+        def set_nat_role(role):
+            def fn(_a):
+                def change(cfg):
+                    holder = helper_holder(cfg)
+                    if holder is not None:
+                        if role is None:
+                            holder.pop('nat', None)
+                        else:
+                            holder['nat'] = role
+
+                cli.modify(change)
+
+            return fn
+
+        def nat_error(e):
+            text = str(e)
+            print(text if text.startswith(('%', 'Incomplete', 'Invalid')) else '% ' + text)
+
+        def resolve_nat_iface(tokens):
+            m = re.fullmatch(r'vlan(\d+)?', tokens[0], re.I)
+            if m and m.group(1) and 1 <= int(m.group(1)) <= 4094:
+                return f'vlan{int(m.group(1))}', 1
+            if m and not m.group(1) and len(tokens) > 1 and tokens[1].isdigit() and 1 <= int(tokens[1]) <= 4094:
+                return f'vlan{int(tokens[1])}', 2
+            dev = sw.norm_iface(tokens[0])
+            return (dev, 1) if dev else None
+
+        def nat_pool(a):
+            try:
+                name, pool = nat.parse_pool([a[0]] + a[1].split())
+            except nat.NatError as e:
+                nat_error(e)
+                return
+            cli.modify(lambda cfg: cfg.setdefault('nat', {}).setdefault('pools', {}).__setitem__(name, pool))
+
+        def nat_pool_del(a):
+            def change(cfg):
+                cfg.get('nat', {}).get('pools', {}).pop(a[0], None)
+                prune_nat(cfg)
+
+            cli.modify(change)
+
+        def prune_nat(cfg):
+            n = cfg.get('nat', {})
+            if not n.get('pools'):
+                n.pop('pools', None)
+            if not n.get('rules'):
+                n.pop('rules', None)
+            if not n:
+                cfg.pop('nat', None)
+
+        def nat_source(a):
+            try:
+                rule = nat.parse_source(a[0].split(), resolve_nat_iface)
+            except nat.NatError as e:
+                nat_error(e)
+                return
+
+            def change(cfg):
+                rules = cfg.setdefault('nat', {}).setdefault('rules', [])
+                rules[:] = [r for r in rules if nat.rule_key(r) != nat.rule_key(rule)] + [rule]
+
+            cli.modify(change)
+
+        def nat_source_del(a):
+            try:
+                rule = nat.parse_source(a[0].split(), resolve_nat_iface)
+            except nat.NatError as e:
+                nat_error(e)
+                return
+
+            def change(cfg):
+                rules = cfg.get('nat', {}).get('rules', [])
+                rules[:] = [r for r in rules if nat.rule_key(r) != nat.rule_key(rule)]
+                prune_nat(cfg)
+
+            cli.modify(change)
+
+        def show_nat_translations(_a):
+            print(nat.show_translations(cli.cfg().get('nat', {}), self.conntrack_text()))
+
+        def show_nat_statistics(_a):
+            inside, outside = self.nat_roles(cli.cfg())
+            print(nat.show_statistics(cli.cfg().get('nat', {}), {self.nat_iface_name(d) for d in inside}, {self.nat_iface_name(d) for d in outside}, self.conntrack_text()))
+
+        def clear_nat(_a):
+            sw.sh('conntrack', '-F')
+
+        nat_shows = [(['show', 'ip', 'nat', 'translations'], show_nat_translations, 'Translation Entries'),
+                     (['show', 'ip', 'nat', 'statistics'], show_nat_statistics, 'Translation statistics')]
+        nat_clear = [(['clear', 'ip', 'nat', 'translation', '*'], clear_nat, 'Delete all dynamic translations'),
+                     (['clear', 'ip', 'nat', 'translation', 'forced'], clear_nat, 'Delete all dynamic translations')]
+        nat_entries = [
+            (['ip', 'nat', 'pool', '<word>', '<line>'], nat_pool, 'Define pool of addresses'),
+            (['no', 'ip', 'nat', 'pool', '<word>'], nat_pool_del, 'Delete a pool of addresses'),
+            (['ip', 'nat', 'inside', 'source', '<line>'], nat_source, 'Source address translation'),
+            (['no', 'ip', 'nat', 'inside', 'source', '<line>'], nat_source_del, 'Source address translation'),
+        ]
+
         def show_access_lists(a):
             print(self.show_acls(cli.cfg(), a[0] if a else None))
 
@@ -990,6 +1137,438 @@ class L3Plugin:
             (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
             (['<line>'], acl_line, 'Access list entry'),
         ]
+        # ---- DHCP サーバー（ip dhcp pool、dhcp.py。dnsmasq。ルーターと共通） ----
+        def dhcp_error(e):
+            text = str(e)
+            print(text if text.startswith('%') or text.startswith('Incomplete') or text.startswith('Invalid') else '% ' + text)
+
+        def prune_dhcp(cfg):
+            d = cfg.get('dhcp', {})
+            for k in ('pools', 'excluded'):
+                if k in d and not d[k]:
+                    d.pop(k)
+            if 'dhcp' in cfg and not cfg['dhcp']:
+                cfg.pop('dhcp')
+
+        def dhcp_excluded(a):
+            try:
+                r = dhcp.parse_excluded(a[0].split())
+            except dhcp.DhcpError as e:
+                dhcp_error(e)
+                return
+
+            def change(cfg):
+                ex = cfg.setdefault('dhcp', {}).setdefault('excluded', [])
+                if r not in ex:
+                    ex.append(r)
+
+            cli.modify(change)
+
+        def dhcp_excluded_del(a):
+            try:
+                r = dhcp.parse_excluded(a[0].split())
+            except dhcp.DhcpError as e:
+                dhcp_error(e)
+                return
+
+            def change(cfg):
+                ex = cfg.get('dhcp', {}).get('excluded', [])
+                if r in ex:
+                    ex.remove(r)
+                prune_dhcp(cfg)
+
+            cli.modify(change)
+
+        def dhcp_pool(a):
+            if not re.fullmatch(r'[\w.-]{1,32}', a[0]):
+                print("% Invalid input detected at '^' marker.")
+                return
+            cli.modify(lambda cfg: cfg.setdefault('dhcp', {}).setdefault('pools', {}).setdefault(a[0], {}))
+            cli.mode = 'dhcp'
+            cli.dhcp_pool = a[0]
+
+        def dhcp_pool_del(a):
+            def change(cfg):
+                cfg.get('dhcp', {}).get('pools', {}).pop(a[0], None)
+                prune_dhcp(cfg)
+
+            cli.modify(change)
+
+        def dhcp_line_of(word):
+            return lambda a: dhcp_line([f'{word} {a[0]}'])
+
+        def dhcp_line(a):
+            tokens = a[0].split()
+            if config_fallthrough(tokens):
+                return
+            negate = tokens[0].lower() == 'no'
+            words = tokens[1:] if negate else tokens
+            word = next((w for w in dhcp.POOL_COMMANDS if words and w.startswith(words[0].lower()) and len(words[0]) >= 2), None)
+            if word is None:
+                print("% Invalid input detected at '^' marker.")
+                return
+            name = cli.dhcp_pool
+            try:
+                dhcp.apply_pool_command({}, word, words[1:], negate)   # 先に検査する
+            except dhcp.DhcpError as e:
+                dhcp_error(e)
+                return
+            cli.modify(lambda cfg: dhcp.apply_pool_command(cfg['dhcp']['pools'][name], word, words[1:], negate))
+
+        def leases_text():
+            try:
+                with open(DHCP_LEASES) as f:
+                    return f.read()
+            except OSError:
+                return ''
+
+        def show_dhcp_binding(_a):
+            print(dhcp.show_binding(leases_text(), time.time()))
+
+        def show_dhcp_pool(a):
+            print(dhcp.show_pool(cli.cfg().get('dhcp', {}), leases_text(), a[0] if a else None))
+
+        def clear_dhcp_binding(_a):
+            sw.sh('pkill', '-x', 'dnsmasq')
+            try:
+                open(DHCP_LEASES, 'w').close()
+            except OSError:
+                pass
+
+        dhcp_shows = [(['show', 'ip', 'dhcp', 'binding'], show_dhcp_binding, 'DHCP address bindings'),
+                      (['show', 'ip', 'dhcp', 'pool'], show_dhcp_pool, 'DHCP pools'),
+                      (['show', 'ip', 'dhcp', 'pool', '<word>'], show_dhcp_pool, 'One DHCP pool')]
+        dhcp_clear = [(['clear', 'ip', 'dhcp', 'binding', '*'], clear_dhcp_binding, 'Delete all DHCP bindings')]
+        dhcp_entries = [
+            (['ip', 'dhcp', 'excluded-address', '<line>'], dhcp_excluded, 'Prevent DHCP from assigning certain addresses'),
+            (['no', 'ip', 'dhcp', 'excluded-address', '<line>'], dhcp_excluded_del, 'Prevent DHCP from assigning certain addresses'),
+            (['ip', 'dhcp', 'pool', '<word>'], dhcp_pool, 'Configure DHCP address pools'),
+            (['no', 'ip', 'dhcp', 'pool', '<word>'], dhcp_pool_del, 'Delete a DHCP pool'),
+        ]
+        dhcp_mode_entries = [
+            (['end'], cli.do_end, 'Exit from configure mode'),
+            (['exit'], cli.do_exit, 'Exit from DHCP pool configuration mode'),
+            (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
+            (['network', '<line>'], dhcp_line_of('network'), dhcp.POOL_COMMANDS['network'][0]),
+            (['default-router', '<line>'], dhcp_line_of('default-router'), dhcp.POOL_COMMANDS['default-router'][0]),
+            (['dns-server', '<line>'], dhcp_line_of('dns-server'), dhcp.POOL_COMMANDS['dns-server'][0]),
+            (['domain-name', '<line>'], dhcp_line_of('domain-name'), dhcp.POOL_COMMANDS['domain-name'][0]),
+            (['lease', '<line>'], dhcp_line_of('lease'), dhcp.POOL_COMMANDS['lease'][0]),
+            (['<line>'], dhcp_line, 'DHCP pool command'),
+        ]
+        # ---- IPsec（crypto isakmp / ipsec / map、interface Tunnel。ipsec.py。strongSwan） ----
+        def ipsec_do(fn):
+            """cfg['ipsec'] を変える。誤りは表示して、保存しない"""
+            def change(cfg):
+                ip = cfg.setdefault('ipsec', {})
+                try:
+                    fn(ip)
+                finally:
+                    ipsec.prune(ip)
+                    if not ip:
+                        cfg.pop('ipsec', None)
+
+            try:
+                cli.modify(change)
+                return True
+            except ipsec.IpsecError as e:
+                text = str(e)
+                print(text if text.startswith(('%', 'Incomplete', 'Invalid')) else '% ' + text)
+                return False
+
+        def match_path(paths, tokens):
+            """略した語（se pe）も通す。(完全な語の並び, 残りの語)。合わなければ None"""
+            best = None
+            for path in paths:
+                if len(tokens) >= len(path) and all(w.startswith(t.lower()) for t, w in zip(tokens, path)):
+                    if best is None or len(path) > len(best[0]):
+                        best = (path, tokens[len(path):])
+            return best
+
+        def enter_policy(a):
+            def f(ip):
+                cli.ipsec_prio = ipsec.policy_new(ip, a[0])
+            if ipsec_do(f):
+                cli.mode = 'isakmp'
+
+        def isakmp_line(a):
+            tokens = a[0].split()
+            if config_fallthrough(tokens):
+                return
+            negate = tokens[0].lower() == 'no'
+            words = tokens[1:] if negate else tokens
+            word = next((w for w in ipsec.POLICY_WORDS if words and w.startswith(words[0].lower())), None)
+            if word is None:
+                print("% Invalid input detected at '^' marker.")
+                return
+            ipsec_do(lambda ip: ipsec.policy_set(ip, cli.ipsec_prio, word, words[1:], negate))
+
+        def enter_transform(a):
+            words = a[1].split() if len(a) > 1 else []
+
+            def f(ip):
+                ipsec.transform_new(ip, a[0], words)
+                cli.ipsec_name = a[0]
+            if ipsec_do(f):
+                cli.mode = 'transform'
+
+        def transform_line(a):
+            tokens = a[0].split()
+            if config_fallthrough(tokens):
+                return
+            if tokens[0].lower() == 'mode' and len(tokens) == 2:
+                ipsec_do(lambda ip: ipsec.transform_mode(ip, cli.ipsec_name, tokens[1].lower()))
+            else:
+                print("% Invalid input detected at '^' marker.")
+
+        def enter_cmap(a):
+            if a[2].lower() != 'ipsec-isakmp':
+                print("% Invalid input detected at '^' marker.")
+                return
+
+            def f(ip):
+                cli.ipsec_seq = ipsec.map_new(ip, a[0], a[1])
+                cli.ipsec_name = a[0]
+            if ipsec_do(f):
+                cli.mode = 'cmap'
+
+        def cmap_line(a):
+            tokens = a[0].split()
+            if config_fallthrough(tokens):
+                return
+            negate = tokens[0].lower() == 'no'
+            m = match_path(ipsec.MAP_PATHS, tokens[1:] if negate else tokens)
+            if m is None:
+                print("% Invalid input detected at '^' marker.")
+                return
+            ipsec_do(lambda ip: ipsec.map_cmd(ip, cli.ipsec_name, cli.ipsec_seq, m[0], m[1], negate))
+
+        def enter_profile(a):
+            def f(ip):
+                ipsec.profile_new(ip, a[0])
+                cli.ipsec_name = a[0]
+            if ipsec_do(f):
+                cli.mode = 'ipprofile'
+
+        def profile_line(a):
+            tokens = a[0].split()
+            if config_fallthrough(tokens):
+                return
+            negate = tokens[0].lower() == 'no'
+            m = match_path(ipsec.PROFILE_PATHS, tokens[1:] if negate else tokens)
+            if m is None:
+                print("% Invalid input detected at '^' marker.")
+                return
+            ipsec_do(lambda ip: ipsec.profile_cmd(ip, cli.ipsec_name, m[0], m[1], negate))
+
+        def crypto_map_apply(negate):
+            def fn(a):
+                def change(cfg):
+                    holder = helper_holder(cfg)
+                    if holder is not None:
+                        if negate:
+                            holder.pop('crypto_map', None)
+                        else:
+                            holder['crypto_map'] = a[0]
+                cli.modify(change)
+
+            return fn
+
+        def enter_tunnel(a):
+            if not a[0].isdigit() or int(a[0]) > 9999:
+                print("% Invalid input detected at '^' marker.")
+                return
+            cli.modify(lambda cfg: cfg.setdefault('tunnels', {}).setdefault(str(int(a[0])), {}))
+            cli.tunnel_id = int(a[0])
+            cli.mode = 'tunnel'
+
+        def delete_tunnel(a):
+            def change(cfg):
+                cfg.get('tunnels', {}).pop(str(int(a[0])), None)
+                if not cfg.get('tunnels'):
+                    cfg.pop('tunnels', None)
+            if a[0].isdigit():
+                cli.modify(change)
+
+        def tunnel_change(fn):
+            def change(cfg):
+                fn(cfg['tunnels'].setdefault(str(cli.tunnel_id), {}))
+            cli.modify(change)
+
+        def tunnel_cmd(negate):
+            def fn(a):
+                words = a[0].split()
+
+                def f(t):
+                    tt = t.setdefault('tunnel', {})
+                    try:
+                        ipsec.tunnel_set(tt, words, negate)
+                    finally:
+                        if not tt:
+                            t.pop('tunnel', None)
+                try:
+                    tunnel_change(f)
+                except ipsec.IpsecError as e:
+                    text = str(e)
+                    print(text if text.startswith(('%', 'Incomplete', 'Invalid')) else '% ' + text)
+
+            return fn
+
+        def tunnel_address(a):
+            prefix = sw.mask_to_prefix(a[1])
+            if prefix is None or prefix > 30 or not sw.is_ipv4(a[0]):
+                print("% Invalid input detected at '^' marker.")
+                return
+            tunnel_change(lambda t: t.__setitem__('address', f'{a[0]}/{prefix}'))
+
+        def tunnel_no_address(_a):
+            tunnel_change(lambda t: t.pop('address', None))
+
+        def tunnel_shutdown(on):
+            return lambda _a: tunnel_change(lambda t: t.__setitem__('shutdown', True) if on else t.pop('shutdown', None))
+
+        def ipsec_applied(cfg):
+            return self.ipsec_applied(cfg)
+
+        # IKEv2・攻撃モードの peer のブロック（ipsec.BLOCKS を種類ごとに）
+        def enter_block(kind):
+            def fn(a):
+                got = {}
+                if ipsec_do(lambda ip: got.update(ipsec.block_enter(ip, kind, a[0]))):
+                    cli.ipsec_ctx = got
+                    cli.mode = kind
+            return fn
+
+        def block_line(kind):
+            def fn(a):
+                tokens = a[0].split()
+                if config_fallthrough(tokens):
+                    return
+                negate = tokens[0].lower() == 'no'
+                m = match_path([list(p) for p in ipsec.BLOCKS[kind]['paths']], tokens[1:] if negate else tokens)
+                if m is None:
+                    print("% Invalid input detected at '^' marker.")
+                    return
+                path, rest = m
+                if kind == 'ikev2-keyring' and path == ['peer'] and not negate:
+                    if len(rest) != 1:
+                        print('% Incomplete command.' if not rest else "% Invalid input detected at '^' marker.")
+                        return
+                    got = {}
+                    if ipsec_do(lambda ip: got.update(ipsec.block_enter(ip, 'ikev2-peer', rest[0], parent=cli.ipsec_ctx['name']))):
+                        cli.ipsec_ctx = got
+                        cli.mode = 'ikev2-peer'
+                    return
+                ipsec_do(lambda ip: ipsec.block_cmd(ip, kind, cli.ipsec_ctx, path, rest, negate))
+            return fn
+
+        def peer_exit(_a):
+            cli.mode = 'ikev2-keyring'
+            cli.ipsec_ctx = {'name': cli.ipsec_ctx['name']}
+
+        def show_ikev2_sa(_a):
+            print(ipsec.show_ikev2_sa(ipsec.parse_sas(self.swanctl_sas())))
+
+        def show_isakmp_sa(_a):
+            print(ipsec.show_isakmp_sa(ipsec.parse_sas(self.swanctl_sas())))
+
+        def show_isakmp_policy(_a):
+            print(ipsec.show_isakmp_policy(cli.cfg().get('ipsec', {})))
+
+        def show_transform_sets(_a):
+            print(ipsec.show_transform_sets(cli.cfg().get('ipsec', {})))
+
+        def show_profiles(_a):
+            print(ipsec.show_profiles(cli.cfg().get('ipsec', {})))
+
+        def show_cmap(_a):
+            cfg = cli.cfg()
+            print(ipsec.show_map(cfg.get('ipsec', {}), ipsec_applied(cfg)))
+
+        def show_ipsec_sa(_a):
+            cfg = cli.cfg()
+            applied = ipsec_applied(cfg)
+            tunnels = ipsec.tunnel_specs(self.tunnel_view(cfg), self.addr_of)
+            entries = ipsec.active_entries(cfg.get('ipsec', {}), applied, cfg.get('acls', {})) + ipsec.tunnel_entries(cfg.get('ipsec', {}), tunnels)
+            print(ipsec.show_ipsec_sa(cfg.get('ipsec', {}), ipsec.parse_sas(self.swanctl_sas()), applied, entries))
+
+        def clear_crypto(_a):
+            for sa in ipsec.parse_sas(self.swanctl_sas()):
+                sw.sh('swanctl', '--terminate', '--ike', sa['name'], timeout=15)
+
+        def show_pki(fn):
+            return lambda _a: print(fn(cli.cfg().get('ipsec', {})))
+
+        def pki_say(fn):
+            return lambda a: ipsec_do(lambda ip: print(fn(ip, *a[0].split())))
+
+        pki_cmds = [(['crypto', 'key', 'generate', '<line>'], lambda a: ipsec_do(lambda ip: print(ipsec.key_generate(ip, a[0].split()))), 'Generate new keys'),
+                    (['crypto', 'key', 'zeroize', '<line>'], lambda a: ipsec_do(lambda ip: ipsec.key_zeroize(ip, a[0].split())), 'Remove keys'),
+                    (['crypto', 'pki', 'authenticate', '<word>'], pki_say(lambda ip, name: ipsec.pki_authenticate(ip, name)), 'Get the CA certificate'),
+                    (['crypto', 'pki', 'enroll', '<word>'], pki_say(lambda ip, name: ipsec.pki_enroll(ip, name)), 'Request a certificate from the CA')]
+        pki_shows = [(['show', 'crypto', 'pki', 'trustpoints'], show_pki(ipsec.show_pki_trustpoints), 'Trustpoints'),
+                     (['show', 'crypto', 'pki', 'certificates'], show_pki(ipsec.show_pki_certificates), 'Certificates'),
+                     (['show', 'crypto', 'pki', 'server'], show_pki(ipsec.show_pki_server), 'Certificate server'),
+                     (['show', 'crypto', 'key', 'mypubkey', 'rsa'], show_pki(ipsec.show_mypubkey), 'Public parts of my RSA keys')]
+        ipsec_shows = [(['show', 'crypto', 'isakmp', 'sa'], show_isakmp_sa, 'IKE Security Associations'),
+                       (['show', 'crypto', 'isakmp', 'policy'], show_isakmp_policy, 'Show ISAKMP protection suite policy'),
+                       (['show', 'crypto', 'ipsec', 'sa'], show_ipsec_sa, 'IPsec Security Associations'),
+                       (['show', 'crypto', 'ipsec', 'transform-set'], show_transform_sets, 'Crypto transform sets'),
+                       (['show', 'crypto', 'ipsec', 'profile'], show_profiles, 'IPsec profiles'),
+                       (['show', 'crypto', 'map'], show_cmap, 'Crypto maps')]
+        ipsec_shows.append((['show', 'crypto', 'ikev2', 'sa'], show_ikev2_sa, 'IKEv2 Security Associations'))
+        ipsec_clear = [(['clear', 'crypto', 'sa'], clear_crypto, 'Clear IPsec security associations'),
+                       (['clear', 'crypto', 'isakmp'], clear_crypto, 'Clear IKE security associations')]
+        ipsec_entries = [
+            (['crypto', 'isakmp', 'policy', '<word>'], enter_policy, 'Set policy for an ISAKMP protection suite'),
+            (['no', 'crypto', 'isakmp', 'policy', '<word>'], lambda a: ipsec_do(lambda ip: ipsec.policy_del(ip, a[0])), 'Delete an ISAKMP policy'),
+            (['crypto', 'isakmp', 'key', '<line>'], lambda a: ipsec_do(lambda ip: ipsec.key_set(ip, a[0].split())), 'Set pre-shared key for remote peer'),
+            (['no', 'crypto', 'isakmp', 'key', '<line>'], lambda a: ipsec_do(lambda ip: ipsec.key_del(ip, a[0].split())), 'Delete a pre-shared key'),
+            (['crypto', 'ipsec', 'transform-set', '<word>', '<line>'], enter_transform, 'Define transform and settings'),
+            (['no', 'crypto', 'ipsec', 'transform-set', '<word>'], lambda a: ipsec_do(lambda ip: ipsec.transform_del(ip, a[0])), 'Delete a transform set'),
+            (['crypto', 'ipsec', 'profile', '<word>'], enter_profile, 'Define an IPsec profile'),
+            (['no', 'crypto', 'ipsec', 'profile', '<word>'], lambda a: ipsec_do(lambda ip: ipsec.profile_del(ip, a[0])), 'Delete an IPsec profile'),
+            (['crypto', 'map', '<word>', '<word>', '<word>'], enter_cmap, 'Enter a crypto map'),
+            (['no', 'crypto', 'map', '<word>'], lambda a: ipsec_do(lambda ip: ipsec.map_del(ip, a[0])), 'Delete a crypto map'),
+            (['no', 'crypto', 'map', '<word>', '<word>'], lambda a: ipsec_do(lambda ip: ipsec.map_del(ip, a[0], a[1])), 'Delete a crypto map entry'),
+            (['interface', 'tunnel', '<word>'], enter_tunnel, 'Tunnel interface'),
+            (['no', 'interface', 'tunnel', '<word>'], delete_tunnel, 'Delete a tunnel interface'),
+        ]
+        for _kind, _b in ipsec.BLOCKS.items():
+            if _b['enter']:
+                ipsec_entries += [(_b['enter'] + ['<word>'], enter_block(_kind), 'Enter ' + _b['prompt']),
+                                  (['no'] + _b['enter'] + ['<word>'], (lambda k: lambda a: ipsec_do(lambda ip: ipsec.block_del(ip, k, a[0])))(_kind), 'Delete it')]
+        crypto_if_entries = [
+            (['crypto', 'map', '<word>'], crypto_map_apply(False), 'Assign a crypto map to the interface'),
+            (['no', 'crypto', 'map'], crypto_map_apply(True), 'Remove the crypto map from the interface'),
+            (['no', 'crypto', 'map', '<word>'], crypto_map_apply(True), 'Remove the crypto map from the interface'),
+        ]
+
+        def own_mode(line_handler, exit_help):
+            return [
+                (['end'], cli.do_end, 'Exit from configure mode'),
+                (['exit'], cli.do_exit, exit_help),
+                (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
+                (['<line>'], line_handler, 'Command of this mode'),
+            ]
+
+        block_modes = {}
+        for _kind, _b in ipsec.BLOCKS.items():
+            block_modes[_kind] = own_mode(block_line(_kind), 'Exit from the current mode')
+        block_modes['ikev2-peer'] = [(['exit'], peer_exit, 'Exit to the keyring')] + [e for e in block_modes['ikev2-peer'] if e[0] != ['exit']]
+        tunnel_mode_entries = [
+            (['end'], cli.do_end, 'Exit from configure mode'),
+            (['exit'], cli.do_exit, 'Exit from the current mode'),
+            (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
+            (['ip', 'address', '<ip>', '<mask>'], tunnel_address, 'Set the IP address of the tunnel'),
+            (['no', 'ip', 'address'], tunnel_no_address, 'Remove the IP address'),
+            (['tunnel', '<line>'], tunnel_cmd(False), 'protocol-over-protocol tunneling (source, destination, mode, protection)'),
+            (['no', 'tunnel', '<line>'], tunnel_cmd(True), 'Remove a tunnel setting'),
+            (['ip', 'ospf', '<line>'], iface_ospf(False), 'OSPF interface commands'),
+            (['no', 'ip', 'ospf', '<line>'], iface_ospf(True), 'OSPF interface commands'),
+            (['shutdown'], tunnel_shutdown(True), 'Shutdown the selected interface'),
+            (['no', 'shutdown'], tunnel_shutdown(False), 'Restart the selected interface'),
+        ]
         iface_entries = [
             (['ip', 'ospf', '<line>'], iface_ospf(False), 'OSPF interface commands'),
             (['no', 'ip', 'ospf', '<line>'], iface_ospf(True), 'OSPF interface commands'),
@@ -998,6 +1577,10 @@ class L3Plugin:
             (['ip', 'helper-address', '<ip>'], helper_add, 'Specify a destination address for UDP broadcasts (DHCP relay)'),
             (['no', 'ip', 'helper-address'], helper_del, 'Remove all helper addresses'),
             (['no', 'ip', 'helper-address', '<ip>'], helper_del, 'Remove a helper address'),
+            (['ip', 'nat', 'inside'], set_nat_role('inside'), 'Inside interface for address translation'),
+            (['ip', 'nat', 'outside'], set_nat_role('outside'), 'Outside interface for address translation'),
+            (['no', 'ip', 'nat', 'inside'], set_nat_role(None), 'Remove the NAT role'),
+            (['no', 'ip', 'nat', 'outside'], set_nat_role(None), 'Remove the NAT role'),
             (['ip', 'access-group', '<word>', '<word>'], set_access_group, 'Specify access control for packets (in|out)'),
             (['no', 'ip', 'access-group', '<word>'], unset_access_group, 'Remove the access group (in|out)'),
             (['no', 'ip', 'access-group', '<word>', '<word>'], unset_access_group, 'Remove the access group'),
@@ -1022,8 +1605,8 @@ class L3Plugin:
             (['no', 'ip', 'community-list', '<line>'], frr_global('ip community-list', True), 'Add a community list entry'),
         ]
         return {
-            'exec': [show_route] + shows + acl_shows,
-            'user': [show_route] + shows + acl_shows,
+            'exec': [show_route] + shows + acl_shows + nat_shows + nat_clear + dhcp_shows + dhcp_clear + ipsec_shows + ipsec_clear + pki_shows + pki_cmds,
+            'user': [show_route] + shows + acl_shows + nat_shows + dhcp_shows,
             'acl-std': acl_mode_entries,
             'acl-ext': acl_mode_entries,
             'route-map': [
@@ -1039,8 +1622,15 @@ class L3Plugin:
                 (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
                 (['<line>'], router_line, 'Routing protocol command'),
             ],
-            'svi': iface_entries,
-            'config': router_entries + policy_entries + acl_entries + [
+            'svi': iface_entries + crypto_if_entries,
+            'dhcp': dhcp_mode_entries,
+            'isakmp': own_mode(isakmp_line, 'Exit from ISAKMP policy configuration mode'),
+            'transform': own_mode(transform_line, 'Exit from crypto transform configuration mode'),
+            'cmap': own_mode(cmap_line, 'Exit from crypto map configuration mode'),
+            'ipprofile': own_mode(profile_line, 'Exit from IPsec profile configuration mode'),
+            'tunnel': tunnel_mode_entries,
+            **block_modes,
+            'config': router_entries + policy_entries + acl_entries + nat_entries + dhcp_entries + ipsec_entries + pki_cmds + [
                 (['track', '<word>', 'interface', '<line>'], set_track(['interface']), 'Track an interface (line-protocol)'),
                 (['track', '<word>', 'ip', 'route', '<line>'], set_track(['ip', 'route']), 'Track a route (reachability)'),
                 (['no', 'track', '<word>'], del_track, 'Remove a tracked object'),
@@ -1050,7 +1640,7 @@ class L3Plugin:
                 (['no', 'ip', 'route', '<ip>', '<mask>'], del_route, 'Remove static routes'),
                 (['no', 'ip', 'route', '<ip>', '<mask>', '<ip>'], del_route, 'Remove a static route'),
             ],
-            'interface': iface_entries + [
+            'interface': iface_entries + crypto_if_entries + [
                 (['no', 'switchport'], no_switchport, 'Make the interface a routed port'),
                 (['switchport'], switchport, 'Set the interface to switchport (Layer 2) mode'),
                 (['ip', 'address', '<ip>', '<mask>'], ip_address, 'Set the IP address of a routed port'),
@@ -1163,6 +1753,9 @@ class L3Plugin:
         self.sync_vrrp_track(cfg, routing)
         self.sync_dhcp_helper(cfg)
         self.sync_acl(cfg)
+        self.sync_nat(cfg)
+        self.sync_dhcp_server(cfg)
+        self.sync_ipsec(cfg)
 
     def sync_routed_ports(self, cfg, routed):
         sw = self.sw
@@ -1279,6 +1872,51 @@ class L3Plugin:
             if result.returncode != 0:
                 print(f'l3: VRRPの優先度を変えられません: {(result.stderr or result.stdout).strip()}', flush=True)
 
+    @staticmethod
+    def nat_iface_name(dev):
+        m = re.fullmatch(r'vlan(\d+)', dev)
+        return f'Vlan{m.group(1)}' if m else dev
+
+    def nat_roles(self, cfg):
+        """ip nat inside / outside を付けたデバイス。(inside, outside)"""
+        inside, outside = set(), set()
+        for vid, v in cfg.get('svi', {}).items():
+            if v.get('nat'):
+                (inside if v['nat'] == 'inside' else outside).add(f'vlan{vid}')
+        for name in self.routed_ports(cfg):
+            role = cfg['interfaces'][name].get('nat')
+            if role:
+                (inside if role == 'inside' else outside).add(name)
+        return inside, outside
+
+    def sync_nat(self, cfg):
+        """NATをnftablesの表(ip fnl_nat)にし、外側に見せるアドレスにARPで答えられるよう lo に持たせる。設定が変わった時だけ作り直す"""
+        inside, outside = self.nat_roles(cfg)
+        n = cfg.get('nat', {})
+        try:
+            script = nat.compile_nft(n, cfg.get('acls', {}), inside, outside)
+        except (nat.NatError, acl.AclError) as e:
+            print(f'l3: NATを変換できません: {e}', flush=True)
+            return
+        if script != self.nat_state:
+            self.sw.sh('nft', 'delete', 'table', 'ip', 'fnl_nat')
+            if script:
+                result = self._nft(script)
+                if result is not None and result.returncode != 0:
+                    print(f'l3: nftables(NAT): {result.stderr.strip()}', flush=True)
+            self.nat_state = script
+        wanted = nat.global_addresses(n) if script else set()
+        for ip in sorted(wanted - self.nat_aliases):
+            self.sw.sh('ip', 'addr', 'add', f'{ip}/32', 'dev', 'lo')
+        for ip in sorted(self.nat_aliases - wanted):
+            self.sw.sh('ip', 'addr', 'del', f'{ip}/32', 'dev', 'lo')
+        self.nat_aliases = wanted
+
+    def conntrack_text(self):
+        """変換中の接続（コンテナには /proc/net/nf_conntrack が無いので、conntrack コマンドで読む）"""
+        out = self.sw.sh('conntrack', '-L', '-o', 'extended', timeout=5)
+        return out.stdout if out.returncode == 0 else ''
+
     def acl_applications(self, cfg):
         apps = []
         for vid, v in cfg.get('svi', {}).items():
@@ -1290,6 +1928,92 @@ class L3Plugin:
                 if cfg['interfaces'][name].get('acl_' + direction):
                     apps.append((name, direction, cfg['interfaces'][name]['acl_' + direction]))
         return apps
+
+    def sync_dhcp_server(self, cfg):
+        """ip dhcp pool を dnsmasq（DHCP だけ）にする。設定が変わった時か、止まっていた時だけ起動し直す"""
+        sw = self.sw
+        own = []
+        for line in sw.sh('ip', '-4', '-o', 'addr', 'show').stdout.splitlines():
+            w = line.split()
+            if len(w) >= 4 and w[1] not in ('lo', 'eth0'):
+                own.append(str(ipaddress.ip_interface(w[3]).ip))
+        conf = dhcp.render_dnsmasq(cfg.get('dhcp', {}), own, DHCP_LEASES)
+        running = sw.sh('pidof', 'dnsmasq').returncode == 0
+        if conf == self.dnsmasq_conf and (running or not conf):
+            return
+        sw.sh('pkill', '-x', 'dnsmasq')
+        self.dnsmasq_conf = conf
+        if not conf:
+            return
+        try:
+            with open(DHCP_CONF, 'w') as f:
+                f.write(conf)
+            if not os.path.exists(DHCP_LEASES):
+                open(DHCP_LEASES, 'w').close()
+            subprocess.Popen(['dnsmasq', f'--conf-file={DHCP_CONF}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            print('l3: dnsmasqを起動できません', flush=True)
+
+    # ---- IPsec ----
+    def addr_of(self, name):
+        """アドレスならそのまま、デバイス名（vlan10・eth2 など。大文字小文字は問わない）ならそのアドレス。無ければ None"""
+        if not name:
+            return None
+        if name[0].isdigit():
+            return name
+        out = self.sw.sh('ip', '-4', '-o', 'addr', 'show', 'dev', name.lower()).stdout.split()
+        return out[3].split('/')[0] if len(out) >= 4 else None
+
+    def dev_of(self, addr):
+        for line in self.sw.sh('ip', '-4', '-o', 'addr', 'show').stdout.splitlines():
+            w = line.split()
+            if len(w) >= 4 and w[3].split('/')[0] == addr:
+                return w[1]
+        return 'lo'
+
+    def ipsec_applied(self, cfg):
+        """crypto map を付けたインターフェース（SVI・ルーテッドポート）：{map名: (デバイス, ローカルのアドレス)}"""
+        out = {}
+        devs = [(f'vlan{v}', cfg['svi'].get(str(v), {})) for v in self.sw.svi_ids(cfg)] + [(n, cfg['interfaces'][n]) for n in sorted(self.routed_ports(cfg))]
+        for dev, holder in devs:
+            name = holder.get('crypto_map')
+            if name and (name not in out or not out[name][1]):
+                out[name] = (dev, self.addr_of(dev))
+        return out
+
+    def swanctl_sas(self):
+        out = self.sw.sh('swanctl', '--list-sas', timeout=10)
+        return out.stdout if out.returncode == 0 else ''
+
+    def sync_ipsec(self, cfg):
+        """interface Tunnel のデバイス（GRE・VTI）とそのアドレス、crypto map・tunnel protection を swanctl.conf にして、charon に読ませる（設定が無い間は charon も動かさない）"""
+        sw = self.sw
+        tunnels = ipsec.tunnel_specs(self.tunnel_view(cfg), self.addr_of)
+        made = ipsec.sync_tunnel_devices(sw.sh, self.tunnel_devs, tunnels, self.dev_of)
+        for n, t in cfg.get('tunnels', {}).items():
+            dev = f'tunnel{n}'
+            if dev not in made:
+                continue
+            have = [x.split()[3] for x in sw.sh('ip', '-4', '-o', 'addr', 'show', 'dev', dev).stdout.splitlines() if len(x.split()) > 3]
+            want = [t['address']] if t.get('address') else []
+            if have != want:
+                sw.sh('ip', 'addr', 'flush', 'dev', dev)
+                for a in want:
+                    sw.sh('ip', 'addr', 'add', a, 'dev', dev)
+            sw.sh('ip', 'link', 'set', dev, 'down' if t.get('shutdown') else 'up')
+        try:
+            conf = ipsec.swanctl_conf(cfg.get('ipsec', {}), self.ipsec_applied(cfg), cfg.get('acls', {}), tunnels)
+        except Exception as e:
+            print(f'l3: IPsec: {e}', flush=True)
+            conf = ''
+        try:
+            files = ipsec.credential_files(cfg.get('ipsec', {})) if conf else {}
+        except Exception as e:
+            print(f'l3: IPsec credentials: {e}', flush=True)
+            files = {}
+        self.charon.apply(conf, sw.sh, files)
+        self.pki_server.apply(cfg.get('ipsec', {}))
 
     def sync_acl(self, cfg):
         """ACLをnftablesの表(ip fnl_acl)にする。設定が変わった時だけ作り直す。存在しないACLを指す ip access-group は無視（Ciscoと同じく全部通す）"""

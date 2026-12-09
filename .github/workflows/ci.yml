@@ -66,7 +66,10 @@ jobs:
           python -m pyflakes backend/l2switch/swcli.py backend/l2switch/l3.py backend/l2switch/acl.py backend/l2switch/test_swcli.py backend/l2switch/test_l3.py backend/l2switch/test_acl.py backend/cli-common/clikit.py backend/cli-common/test_clikit.py backend/radius/rdcli.py backend/radius/test_rdcli.py backend/server/svcli.py backend/server/svsvc.py backend/server/test_svcli.py
       - name: テスト
         working-directory: backend/l2switch
-        run: python -m unittest -v test_swcli test_l3 test_acl
+        run: python -m unittest -v test_swcli test_l3 test_acl test_nat test_ipsec
+      - name: ルーター（NAT・DHCP の包み、ログの送信）のテスト
+        working-directory: backend/frr-router
+        run: python -m unittest -v test_rtext test_syslog_fwd
       - name: ノード共通のCLI部品のテスト
         working-directory: backend/cli-common
         run: python -m unittest -v test_clikit

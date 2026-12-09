@@ -2,7 +2,7 @@
 # RADIUS のスパイク：スイッチの hostapd（driver=wired）が、外部の FreeRADIUS に問い合わせて、PEAP/MSCHAPv2 の認証が通るか。
 # 使い方: bash tools/experiments/radius-spike.sh [スイッチのイメージ] [PCのイメージ]
 set -u
-SWI="${1:-fnl/l2switch:15}"; PCI="${2:-fnl/pc:1}"
+SWI="${1:-fnl/l2switch:16}"; PCI="${2:-fnl/pc:1}"
 cleanup() { docker rm -f spk-rad spk-sw spk-pc >/dev/null 2>&1; }
 [ -n "${KEEP:-}" ] || trap cleanup EXIT
 cleanup

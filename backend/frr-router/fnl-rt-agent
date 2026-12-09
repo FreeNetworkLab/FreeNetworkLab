@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""ルーターの NAT・DHCP サーバーを、設定（/run/fnl-rt/running.json）どおりに動かし続ける（2026-12-08〜。fnl-start が起動する）
+
+  ・NAT：nftables の表 ip fnl_nat（L3 スイッチと同じ nat.py）。外側に見せるアドレスは、ARP に答えるよう lo に /32 で持たせる
+  ・ip nat inside source list N … の N は、FRR の access-list（fnl-subif-agent が写す /run/fnl-frr-running.conf）から読む
+  ・DHCP：dnsmasq（DNS は止める）。設定が変わったら起動し直す
+設定は、vtysh の包み（fnl-vtysh）が書く。1秒ごとに見て、変わった時だけ作り直す。
+"""
+import ipaddress
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, '/usr/local/lib/fnl')
+import dhcp  # noqa: E402
+import ipsec  # noqa: E402
+import nat  # noqa: E402
+import rtext  # noqa: E402
+
+FRR_RUNNING = '/run/fnl-frr-running.conf'
+DNSMASQ_CONF = os.path.join(rtext.RUN_DIR, 'dnsmasq.conf')
+
+
+def sh(*args, input_=None):
+    try:
+        return subprocess.run(args, input=input_, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(args, 1, '', str(e))
+
+
+def own_addresses():
+    out = sh('ip', '-4', '-o', 'addr', 'show').stdout
+    addrs = []
+    for line in out.splitlines():
+        w = line.split()
+        if len(w) >= 4 and w[1] not in ('lo', 'eth0'):
+            addrs.append(str(ipaddress.ip_interface(w[3]).ip))
+    return addrs
+
+
+class Agent:
+    def __init__(self):
+        self.nft = None
+        self.aliases = set()
+        self.dnsmasq_conf = None
+        self.dnsmasq = None
+        self.charon = ipsec.Charon()
+        self.pki_server = ipsec.PkiServer()
+        self.tunnel_devs = {}
+
+    def tick(self):
+        cfg = rtext.load()
+        try:
+            with open(FRR_RUNNING) as f:
+                acls = rtext.acls_from_frr(f.read())
+        except OSError:
+            acls = {}
+        inside, outside = rtext.roles(cfg)
+        try:
+            script = nat.compile_nft(cfg.get('nat', {}), acls, inside, outside)
+        except Exception as e:  # 解釈できない設定で、エージェントを止めない
+            print(f'fnl-rt-agent: NAT: {e}', flush=True)
+            script = ''
+        if script != self.nft:
+            sh('nft', 'delete', 'table', 'ip', 'fnl_nat')
+            if script:
+                r = sh('nft', '-f', '-', input_=script)
+                if r.returncode != 0:
+                    print(f'fnl-rt-agent: nft: {r.stderr.strip()}', flush=True)
+            self.nft = script
+        wanted = nat.global_addresses(cfg.get('nat', {})) if script else set()
+        for ip in sorted(wanted - self.aliases):
+            sh('ip', 'addr', 'add', f'{ip}/32', 'dev', 'lo')
+        for ip in sorted(self.aliases - wanted):
+            sh('ip', 'addr', 'del', f'{ip}/32', 'dev', 'lo')
+        self.aliases = wanted
+        self.sync_dhcp(cfg)
+        self.sync_ipsec(cfg, acls)
+
+    def sync_ipsec(self, cfg, acls):
+        """crypto map を swanctl.conf にして、charon（strongSwan）に読ませる。設定が無い間は、charon も動かさない"""
+        applied = {}
+        for dev in sorted(cfg.get('interfaces', {})):
+            name = cfg['interfaces'][dev].get('crypto_map')
+            if name and (name not in applied or not applied[name][1]):
+                out = sh('ip', '-4', '-o', 'addr', 'show', 'dev', dev).stdout.split()
+                applied[name] = (dev, out[3].split('/')[0] if len(out) >= 4 else None)
+        tunnels = self.sync_tunnels(cfg)
+        try:
+            conf = ipsec.swanctl_conf(cfg.get('ipsec', {}), applied, acls, tunnels)
+        except Exception as e:
+            print(f'fnl-rt-agent: IPsec: {e}', flush=True)
+            conf = ''
+        try:
+            files = ipsec.credential_files(cfg.get('ipsec', {})) if conf else {}
+        except Exception as e:
+            print(f'fnl-rt-agent: IPsec credentials: {e}', flush=True)
+            files = {}
+        self.charon.apply(conf, sh, files)
+        self.pki_server.apply(cfg.get('ipsec', {}))
+
+    def addr_of(self, name):
+        """tunnel source：アドレスならそのまま、インターフェース名ならそのアドレス（無ければ None）"""
+        if not name:
+            return None
+        if name[0].isdigit():
+            return name
+        out = sh('ip', '-4', '-o', 'addr', 'show', 'dev', name).stdout.split()
+        return out[3].split('/')[0] if len(out) >= 4 else None
+
+    def dev_of(self, addr):
+        for line in sh('ip', '-4', '-o', 'addr', 'show').stdout.splitlines():
+            w = line.split()
+            if len(w) >= 4 and w[3].split('/')[0] == addr:
+                return w[1]
+        return 'lo'
+
+    def sync_tunnels(self, cfg):
+        """interface Tunnel の GRE（素の GRE も）・VTI のデバイスを作り、IPsec の対象（tunnels）を返す"""
+        tunnels = ipsec.tunnel_specs(cfg.get('interfaces', {}), self.addr_of)
+        for dev in ipsec.sync_tunnel_devices(sh, self.tunnel_devs, tunnels, self.dev_of):
+            sh('ip', 'link', 'set', dev, 'up')
+        return tunnels
+
+    def sync_dhcp(self, cfg):
+        conf = dhcp.render_dnsmasq(cfg.get('dhcp', {}), own_addresses(), rtext.LEASES)
+        alive = self.dnsmasq is not None and self.dnsmasq.poll() is None
+        if conf == self.dnsmasq_conf and (alive or not conf):
+            return
+        if self.dnsmasq is not None and self.dnsmasq.poll() is None:
+            self.dnsmasq.terminate()
+            try:
+                self.dnsmasq.wait(5)
+            except subprocess.TimeoutExpired:
+                self.dnsmasq.kill()
+        self.dnsmasq = None
+        self.dnsmasq_conf = conf
+        if not conf:
+            return
+        os.makedirs(rtext.RUN_DIR, exist_ok=True)
+        with open(DNSMASQ_CONF, 'w') as f:
+            f.write(conf)
+        if not os.path.exists(rtext.LEASES):
+            open(rtext.LEASES, 'w').close()
+        try:
+            self.dnsmasq = subprocess.Popen(['dnsmasq', f'--conf-file={DNSMASQ_CONF}'])
+        except OSError as e:
+            print(f'fnl-rt-agent: dnsmasq: {e}', flush=True)
+
+
+def main():
+    agent = Agent()
+    while True:
+        try:
+            agent.tick()
+        except Exception as e:
+            print(f'fnl-rt-agent: {e}', flush=True)
+        time.sleep(1)
+
+
+if __name__ == '__main__':
+    main()

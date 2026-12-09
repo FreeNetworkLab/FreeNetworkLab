@@ -14,12 +14,14 @@
 | FRRouting | ルーター、L3 スイッチの経路制御 | GPL-2.0-or-later | `fnl/frr` は公式イメージ（`quay.io/frrouting/frr`）、`fnl/l3switch` は Alpine のパッケージ |
 | mstpd | スイッチの STP／RSTP／MSTP | GPL-2.0 | LICENSE は GPL v2 の全文。ソースを取得してビルドする。コンテナ向けの改修パッチ `backend/l2switch/mstpd/fnl.patch` をこのリポジトリに置く（同じ GPL-2.0 で扱う） |
 | lldpd | LLDP／CDP | ISC | Alpine のパッケージ |
-| nftables | L3 スイッチの ACL | GPL-2.0-or-later | Alpine のパッケージ |
+| nftables | L3 スイッチの ACL・NAT、ルーターの NAT | GPL-2.0-or-later | Alpine のパッケージ |
+| conntrack-tools | L3 スイッチ・ルーターの NAT の変換表（`show ip nat translations`） | GPL-2.0-or-later | Alpine のパッケージ（`fnl/l3switch`・`fnl/frr`） |
 | dhcp-helper | L3 スイッチの DHCP リレー | GPL-2.0-only OR GPL-3.0-only | Alpine のパッケージ |
 | hostapd | スイッチの 802.1X（認証する側） | BSD-3-Clause | Alpine のパッケージ（`fnl/l2switch`・`fnl/l3switch`）。依存の libnl3 は LGPL-2.1-or-later |
 | wpa_supplicant | PC の 802.1X（認証される側） | BSD-3-Clause | Alpine のパッケージ（`fnl/pc`） |
 | FreeRADIUS | RADIUS サーバーのノード（802.1X の認証先） | GPL-2.0-only | Alpine のパッケージ（`fnl/radius`）。ソースは https://github.com/FreeRADIUS/freeradius-server と Alpine の aports |
-| dnsmasq | サーバーのノードの DHCP・DNS | GPL-2.0-or-later（GPL-3.0 も選べる） | Alpine のパッケージ（`fnl/server`）。ソースは https://thekelleys.org.uk/dnsmasq/ |
+| dnsmasq | サーバーのノードの DHCP・DNS、ルーターの DHCP サーバー | GPL-2.0-or-later（GPL-3.0 も選べる） | Alpine のパッケージ（`fnl/server`・`fnl/frr`）。ソースは https://thekelleys.org.uk/dnsmasq/ |
+| strongSwan | ルーター・L3 スイッチの IPsec（IKEv1・IKEv2、証明書の発行・検証の `pki`） | GPL-2.0-or-later | Alpine のパッケージ（`fnl/frr`・`fnl/l3switch`）。ソースは https://www.strongswan.org/ |
 | BusyBox（httpd・ntpd） | サーバーのノードの Web・NTP | GPL-2.0-only | Alpine のパッケージ（`busybox`・`busybox-extras`、`fnl/server`） |
 | Alpine Linux | イメージの土台 | 各パッケージのライセンスによる | |
 | EdgeShark | キャプチャの裏方 | MIT | `backend/edgeshark/` |
@@ -80,7 +82,7 @@ GitHub Container Registry（`ghcr.io/freenetworklab/fnl-web`・`fnl-proxy`）で
 |---|---|---|---|
 | FRRouting | 10.2.1（公式イメージ `quay.io/frrouting/frr:10.2.1`、改変なし） | GPL-2.0-or-later | https://github.com/FRRouting/frr （タグ `frr-10.2.1`） |
 | mstpd | コミット `2e747d80ad48ffd32ec2f918b48a7c7a3916253b` ＋ このリポジトリの `backend/l2switch/mstpd/fnl.patch` | GPL-2.0 | https://github.com/mstpd/mstpd と、改修パッチ（このリポジトリ） |
-| nftables・dhcp-helper・FRR（L3 スイッチ用）ほか Alpine のパッケージ | Alpine Linux 3.22 のもの | 各パッケージのライセンス | https://gitlab.alpinelinux.org/alpine/aports 、https://dl-cdn.alpinelinux.org/alpine/v3.22/ （各パッケージのソース） |
+| nftables・dhcp-helper・FRR（L3 スイッチ用）ほか Alpine のパッケージ | Alpine Linux 3.22 のもの（ルーター `fnl/frr` に足した nftables・conntrack-tools・dnsmasq・strongSwan・lldpd は、公式イメージの土台の Alpine 3.20 のもの） | 各パッケージのライセンス | https://gitlab.alpinelinux.org/alpine/aports 、https://dl-cdn.alpinelinux.org/alpine/v3.22/ （各パッケージのソース） |
 
 - GPL-2.0 の全文は、各ソフトのソース（上の表）にあります。イメージにはラベル（`org.opencontainers.image.source`・`licenses`）でこのリポジトリと
   ライセンスを示しています。ライセンスの情報は、イメージの中の `/licenses`（`LICENSE`、このファイル、GPL-2.0 の全文、入っている Alpine のパッケージの

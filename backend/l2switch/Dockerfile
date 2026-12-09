@@ -16,7 +16,9 @@
 #   fnl/l2switch:14（2026-11-26〜）：Q-in-Q（switchport mode dot1q-tunnel）、802.1X（hostapd・openssl。台帳方式と、RADIUS〔aaa・radius server。2026-11-30〜〕）
 #   fnl/l2switch:15（2026-12-02〜）：syslogサーバーへの送信（logging host・trap・facility）
 #
-#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:15 .      ← リポジトリのルートで
+#   fnl/l2switch:16（2026-12-08〜）：プラグインの拡張点を追加（DHCPプールのモード dhcp-config、キーワードのヘルプ。L2スイッチの動きは変わらない）
+#
+#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:16 .      ← リポジトリのルートで
 
 # mstpdはAlpineのパッケージに無いのでソースから作る。コンテナの中で動かすための改修はmstpd/fnl.patch
 FROM alpine:3.22 AS mstpd

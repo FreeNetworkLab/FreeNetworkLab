@@ -4,7 +4,7 @@
 #   PC ─(eth1)─ SW ─(eth2)── H            ← 認証後に届く相手
 #               SW ─(eth3)── RAD(eth1)    ← RADIUS ノード。SW の SVI（vlan 10）から、RADIUS に問い合わせる
 set -u
-SWI="${1:-fnl/l2switch:15}"; RDI="${2:-fnl/radius:2}"; PCI="${3:-fnl/pc:1}"
+SWI="${1:-fnl/l2switch:16}"; RDI="${2:-fnl/radius:2}"; PCI="${3:-fnl/pc:1}"
 PASS=0; FAIL=0
 ok()  { echo "  [OK]   $1"; PASS=$((PASS+1)); }
 ng()  { echo "  [NG]   $1"; FAIL=$((FAIL+1)); }

@@ -30,7 +30,6 @@ docker compose logs init-accounts    # 最初の管理者（fnladmin）のパス
 
 - [利用者編マニュアル](docs/manual/操作マニュアル_利用者編.pdf)：ラボの作り方、機器の設定、演習の例
 - [管理者編マニュアル](docs/manual/操作マニュアル_管理者編.pdf)：構築と運用
-- [開発](docs/development.md)
 
 ## ライセンス
 

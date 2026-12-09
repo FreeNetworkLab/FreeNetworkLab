@@ -3,7 +3,7 @@
 # 使い方: bash tools/experiments/dot1x-e2e.sh [スイッチのイメージ] [PCのイメージ]   （docker が使えること。数分かかる）
 #   PC ──(eth1)─ SW ─(eth2)── H（認証後に届く）        SW の eth3 ── G（guest VLAN 999 の相手）。リンクは veth で直結（実際のラボと同じ）
 set -u
-SWI="${1:-fnl/l2switch:15}"; PCI="${2:-fnl/pc:1}"
+SWI="${1:-fnl/l2switch:16}"; PCI="${2:-fnl/pc:1}"
 PASS=0; FAIL=0
 ok()  { echo "  [OK]   $1"; PASS=$((PASS+1)); }
 ng()  { echo "  [NG]   $1"; FAIL=$((FAIL+1)); }

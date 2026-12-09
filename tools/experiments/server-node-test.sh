@@ -4,7 +4,7 @@
 # 使い方: bash tools/experiments/server-node-test.sh [サーバーのイメージ] [L3スイッチのイメージ] [PCのイメージ]
 #   PC ─(eth1)─ L3SW(vlan10: 10.0.10.1/24, helper-address 10.0.20.10) ─(eth2: vlan20: 10.0.20.1/24)── SRV(10.0.20.10)
 set -u
-SVI="${1:-fnl/server:2}"; SWI="${2:-fnl/l3switch:12}"; PCI="${3:-fnl/pc:3}"
+SVI="${1:-fnl/server:2}"; SWI="${2:-fnl/l3switch:13}"; PCI="${3:-fnl/pc:3}"
 PASS=0; FAIL=0
 ok()  { echo "  [OK]   $1"; PASS=$((PASS+1)); }
 ng()  { echo "  [NG]   $1"; FAIL=$((FAIL+1)); }

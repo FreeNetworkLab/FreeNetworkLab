@@ -142,7 +142,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # v0.4.0-rc2 のように「-」を含むタグは、リリース候補。Release も「先行リリース」（最新版の扱いにしない）にする
+          # v0.6.0-rc1 のように「-」を含むタグは、リリース候補。Release も「先行リリース」（最新版の扱いにしない）にする
           flags=""
           case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" dist-out/* --title "$GITHUB_REF_NAME" --generate-notes $flags

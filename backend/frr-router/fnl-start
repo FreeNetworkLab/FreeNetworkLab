@@ -3,7 +3,10 @@
 # `log file syslog@A.B.C.D` は、FRR（frr ユーザー）が / に syslog@A.B.C.D を作って書く。ディレクトリを書かせないために、/ を書き込み可（sticky）にする
 # （イメージのビルドで chmod しても、コンテナのルートには残らないので、起動のたびに行う）
 chmod 1777 /
+# NAT・DHCP の設定は、起動のたびに frr.conf から作り直す（FRR の設定と同じく、write memory していない分は消える）
+rm -rf /run/fnl-rt
 /usr/local/bin/fnl-subif-agent &
+/usr/local/bin/fnl-rt-agent &
 /usr/local/bin/fnl-lldpd-start &
 /usr/local/bin/fnl-syslog-fwd &
 exec /usr/lib/frr/docker-start

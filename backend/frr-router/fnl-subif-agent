@@ -37,7 +37,10 @@ while :; do
       last_tx=; tx_since=$now
     fi
   fi
-  if conf=$(vtysh -c "show running-config" 2>/dev/null); then
+  # 本物の vtysh を直に呼ぶ（/usr/bin/vtysh は、NAT・DHCP を足す包み。fnl/frr:6〜）
+  if conf=$(vtysh.real -c "show running-config" 2>/dev/null); then
+    # NAT の list が使う access-list を、fnl-rt-agent に渡す（2026-12-08）
+    printf '%s\n' "$conf" > /run/fnl-frr-running.conf.tmp && mv /run/fnl-frr-running.conf.tmp /run/fnl-frr-running.conf
     # FRRではvtyshのhostnameはそのセッションの中でしか効かず、write memoryするとfrr.confに残る。
     # そのためfrr.confのhostnameを優先し、無ければデーモンのrunning-configの値を使う
     host=$(sed -n 's/^hostname \(.*\)$/\1/p;T;q' /etc/frr/frr.conf 2>/dev/null)

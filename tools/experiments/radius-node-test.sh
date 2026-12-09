@@ -3,7 +3,7 @@
 # 設定の保存（write memory）と、コンテナを作り直しても設定・CA が残ることも確かめる。
 # 使い方: bash tools/experiments/radius-node-test.sh [RADIUSのイメージ] [スイッチのイメージ] [PCのイメージ]
 set -u
-RDI="${1:-fnl/radius:2}"; SWI="${2:-fnl/l2switch:15}"; PCI="${3:-fnl/pc:1}"
+RDI="${1:-fnl/radius:2}"; SWI="${2:-fnl/l2switch:16}"; PCI="${3:-fnl/pc:1}"
 PASS=0; FAIL=0
 ok()  { echo "  [OK]   $1"; PASS=$((PASS+1)); }
 ng()  { echo "  [NG]   $1"; FAIL=$((FAIL+1)); }

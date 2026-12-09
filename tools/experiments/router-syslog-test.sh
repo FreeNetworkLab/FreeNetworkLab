@@ -3,7 +3,7 @@
 # リンクの上げ下げ（%LINK-3-UPDOWN）と、FRR のログが、受け手（UDP 514）に届く。レベルで絞れること、設定を消すと止まることも見る。
 # 使い方: bash tools/experiments/router-syslog-test.sh [FRRのイメージ]
 set -u
-IMG="${1:-fnl/frr:5}"
+IMG="${1:-fnl/frr:6}"
 PASS=0; FAIL=0
 ok()  { echo "  [OK]   $1"; PASS=$((PASS+1)); }
 ng()  { echo "  [NG]   $1"; FAIL=$((FAIL+1)); }

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""vtysh の包み（2026-12-08〜）。イメージでは /usr/bin/vtysh に置き、本物は /usr/bin/vtysh.real に移す。
+
+FRR に無い IOS 風のコマンド（NAT・DHCP サーバー。中身は rtext.py）を、vtysh の中で打てるようにする。
+それ以外は、すべて本物の vtysh がそのまま受ける（? のヘルプ、Tab の補完、行の編集、履歴も本物のまま）。
+
+呼ばれ方ごとの動き：
+  ・対話（コンソール）：本物を疑似端末（pty）の中で動かし、間に立つ。Enter の時に行を見て、こちらのコマンドなら、こちらで実行し、
+    本物の答え（% Unknown command）の代わりに、こちらの答えを出す。show running-config には、こちらの行を足して見せる
+  ・-b（起動時に FRR が frr.conf を読む）：frr.conf からこちらの行を抜いたものを読ませる
+  ・-w（write memory の時に watchfrr が呼ぶ）：本物が frr.conf を書いた後に、こちらの行を書き足す
+  ・-c：こちらのコマンドを含む時だけ、こちらで実行する（show running-config にも、こちらの行を足す）
+包みが壊れていても、ルーターが使えなくならないよう、こちらで扱えない時は本物にそのまま渡す。
+"""
+import os
+import sys
+
+REAL = '/usr/bin/vtysh.real'
+sys.path.insert(0, '/usr/local/lib/fnl')
+
+
+def exec_real(args):
+    os.execv(REAL, [REAL] + args)
+
+
+# ---- -b / -w ----
+
+def boot(args):
+    """起動時の設定の読み込み：こちらの行を抜いた frr.conf を、別の置き場から読ませる"""
+    import rtext
+    conf_dir = os.path.dirname(rtext.FRR_CONF)
+    boot_dir = os.path.join(rtext.RUN_DIR, 'boot')
+    with open(rtext.FRR_CONF) as f:
+        rest, _ = rtext.split_config(f.read())
+    os.makedirs(boot_dir, exist_ok=True)
+    with open(os.path.join(boot_dir, 'frr.conf'), 'w') as f:
+        f.write(rest)
+    vconf = os.path.join(conf_dir, 'vtysh.conf')
+    if os.path.exists(vconf):
+        with open(vconf) as src, open(os.path.join(boot_dir, 'vtysh.conf'), 'w') as dst:
+            dst.write(src.read())
+    elif os.path.exists(os.path.join(boot_dir, 'vtysh.conf')):
+        os.remove(os.path.join(boot_dir, 'vtysh.conf'))
+    exec_real(args + ['--config_dir', boot_dir])
+
+
+def write_config(args):
+    """write memory：本物が frr.conf を書いた後に、こちらの行を足す（frr.conf は bind mount のファイルなので、その場で書き換える）"""
+    import subprocess
+    code = subprocess.call([REAL] + args)
+    if code == 0:
+        try:
+            import rtext
+            with open(rtext.FRR_CONF) as f:
+                text = f.read()
+            merged = rtext.merge_config(text, rtext.load())
+            if merged != text:
+                with open(rtext.FRR_CONF, 'r+') as f:
+                    f.write(merged)
+                    f.truncate()
+        except Exception as e:
+            print(f'% FNL: could not save NAT/DHCP settings: {e}', file=sys.stderr)
+            return 1
+    return code
+
+
+# ---- -c ----
+
+def track(ctx, line):
+    """本物に渡すコマンドで、モードがどう変わるか（-c の並びで、こちらのコマンドの文脈を知るため。おおまか）"""
+    import re
+    w = line.split()
+    if not w:
+        return ctx
+    if re.fullmatch(r'conf(i(g(u(r(e)?)?)?)?)?', w[0].lower()) and (len(w) == 1 or 'terminal'.startswith(w[1].lower())):
+        return {'mode': 'config', 'iface': None, 'pool': None}
+    if w[0].lower() == 'end':
+        return {'mode': 'exec', 'iface': None, 'pool': None}
+    if w[0].lower() in ('exit', 'quit'):
+        return {'mode': 'config' if ctx['mode'] not in ('config', 'exec') else 'exec', 'iface': None, 'pool': None}
+    if ctx['mode'] in ('config', 'config-if', 'config-router') and len(w) >= 2 and 'interface'.startswith(w[0].lower()) and len(w[0]) >= 2:
+        return {'mode': 'config-if', 'iface': w[1], 'pool': None}
+    if ctx['mode'] != 'exec' and w[0].lower() == 'router':
+        return {'mode': 'config-router', 'iface': None, 'pool': None}
+    return ctx
+
+
+def commands(args):
+    """-c の並び（1つの -c に改行で複数入っていてもよい）。-c 以外の引数があれば None（本物に任せる）"""
+    cmds = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ('-c', '--command') and i + 1 < len(args):
+            cmds += [x for x in args[i + 1].split('\n') if x.strip()]
+            i += 2
+        elif a.startswith('-c') and len(a) > 2:
+            cmds += [x for x in a[2:].split('\n') if x.strip()]
+            i += 1
+        else:
+            return None
+    return cmds
+
+
+def run_commands(args):
+    """こちらのコマンドを含む -c の並び：本物には本物のコマンドだけを（文脈を保つ順で）まとめて渡し、こちらのコマンドは、こちらで実行する。
+    出力は、本物の分が先、こちらの分が後"""
+    import subprocess
+    import rtext
+    cmds = commands(args)
+    if cmds is None:
+        exec_real(args)
+    ext = rtext.Ext()
+    ctx = {'mode': 'exec', 'iface': None, 'pool': None}
+    plan = []   # (種類, コマンド, その時の状況, こちらの出力)
+    for c in cmds:
+        kind = rtext.classify(ctx, c.strip())
+        out = None
+        if kind is None:
+            if ctx['mode'] == 'dhcp':
+                ctx = {'mode': 'config', 'iface': None, 'pool': None}   # プールのモードを抜けて、本物へ（Cisco と同じ）
+            ctx = track(ctx, c)
+        elif kind == 'ours':
+            out, ctx = ext.execute(ctx, c.strip())
+        plan.append((kind, c, dict(ctx), out))
+    if all(k is None for k, _, _, _ in plan):
+        exec_real(args)
+    code = 0
+    real = [c for k, c, _, _ in plan if k is None]
+    if real:
+        argv = [REAL]
+        for c in real:
+            argv += ['-c', c]
+        code = subprocess.call(argv)
+    for kind, c, ctx, out in plan:
+        if kind == 'show-run':
+            out, _ = ext.execute(ctx, c.strip())
+        if out:
+            print(out)
+            if out.startswith('%'):
+                code = code or 1
+    return code
+
+
+# ---- 対話 ----
+
+def interactive(args):
+    from fnl_pty import Proxy
+    return Proxy(REAL, args).run()
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        if '-b' in args or '--boot' in args:
+            boot(args)
+        if '-w' in args or '--writeconfig' in args:
+            sys.exit(write_config(args))
+        if any(a == '-c' or a.startswith('-c') or a == '--command' for a in args):
+            sys.exit(run_commands(args))
+        if not args and sys.stdin.isatty() and sys.stdout.isatty():
+            sys.exit(interactive(args))
+    except SystemExit:
+        raise
+    except Exception as e:   # 包みの不具合で、ルーターの CLI が使えなくならないように
+        print(f'% FNL: {e}', file=sys.stderr)
+    exec_real(args)
+
+
+if __name__ == '__main__':
+    main()

@@ -382,6 +382,123 @@ class FrrConfigDisplayTest(CliTestCase):
         self.assertIn('switchport', out)
 
 
+class DhcpServerCommandTest(CliTestCase):
+    def test_pool_and_running_config(self):
+        out = self.configure(['ip dhcp excluded-address 10.0.10.1 10.0.10.9', 'ip dhcp pool LAN', 'network 10.0.10.0 255.255.255.0',
+                              'default-router 10.0.10.1', 'dns-server 8.8.8.8 1.1.1.1', 'domain-name lab.local', 'lease 0 12'])
+        self.assertNotIn('%', out)
+        config = self.running_config()
+        self.assertIn('ip dhcp excluded-address 10.0.10.1 10.0.10.9\n!', config)
+        self.assertIn('ip dhcp pool LAN\n network 10.0.10.0 255.255.255.0\n default-router 10.0.10.1\n dns-server 8.8.8.8 1.1.1.1\n domain-name lab.local\n lease 0 12\n!', config)
+
+    def test_mistakes_are_refused_and_pool_mode_stays(self):
+        out = self.configure(['ip dhcp pool P', 'network 10.0.10.0 255.0.255.0', 'default-router nope', 'bogus', 'lease 0 0'])
+        self.assertEqual(out.count('\n%'), 4, out)
+        self.assertNotIn('network', self.running_config())
+
+    def test_no_commands_and_config_commands_pass_through(self):
+        self.configure(['ip dhcp pool P', 'network 10.0.10.0/24', 'default-router 10.0.10.1', 'no default-router', 'hostname SW9'])
+        config = self.running_config()
+        self.assertNotIn('default-router', config)
+        self.assertIn('hostname SW9', config)
+        self.configure(['no ip dhcp pool P', 'no ip dhcp excluded-address 1.1.1.1'])
+        self.assertNotIn('dhcp', self.running_config())
+
+
+class IpsecCommandTest(CliTestCase):
+    SETUP = ['crypto isakmp policy 10', 'encryption aes 256', 'hash sha256', 'group 14', 'lifetime 3600', 'exit',
+             'crypto isakmp key SECRET address 198.18.1.2',
+             'crypto ipsec transform-set TS esp-aes 256 esp-sha-hmac', 'mode transport', 'exit',
+             'crypto ipsec profile PROF', 'set transform-set TS', 'exit',
+             'access-list 100 permit ip 10.1.0.0 0.0.0.255 10.2.0.0 0.0.0.255',
+             'crypto map CM 10 ipsec-isakmp', 'set peer 198.18.1.2', 'set transform-set TS', 'match address 100', 'exit']
+
+    def test_crypto_commands_and_running_config(self):
+        out = self.configure(self.SETUP)
+        self.assertNotIn('%', out)
+        self.assertNotIn('Invalid', out)
+        config = self.running_config()
+        self.assertIn('crypto isakmp policy 10\n encryption aes 256\n hash sha256\n authentication pre-share\n group 14\n lifetime 3600\n!', config)
+        self.assertIn('crypto isakmp key SECRET address 198.18.1.2', config)
+        self.assertIn('crypto ipsec transform-set TS esp-aes 256 esp-sha-hmac\n mode transport\n!', config)
+        self.assertIn('crypto ipsec profile PROF\n set transform-set TS\n!', config)
+        self.assertIn('crypto map CM 10 ipsec-isakmp\n set peer 198.18.1.2\n set transform-set TS\n match address 100\n!', config)
+
+    def test_mistakes_are_refused_and_modes_stay(self):
+        out = self.configure(['crypto isakmp policy 10', 'encryption rc4', 'group 3', 'hash crc', 'bogus'])
+        self.assertEqual(out.count('\n%'), 4, out)
+        self.assertIn('not found', self.configure(['crypto map X 10 ipsec-isakmp', 'set transform-set NOPE']))
+        self.assertIn('Incomplete', self.configure(['crypto ipsec transform-set T esp-aes']))
+        self.assertIn('Invalid', self.configure(['crypto map X 10 gre']))
+
+    def test_global_commands_pass_through_inside_a_crypto_mode(self):
+        self.configure(['crypto isakmp policy 10', 'encryption aes', 'crypto isakmp policy 20', 'hash md5', 'hostname SW9'])
+        config = self.running_config()
+        self.assertIn('crypto isakmp policy 20', config)
+        self.assertIn('hostname SW9', config)
+
+    def test_crypto_map_on_svi_and_routed_port(self):
+        self.configure(self.SETUP + ['interface vlan 10', 'ip address 198.18.1.1 255.255.255.0', 'crypto map CM',
+                                     'exit', 'interface eth3', 'no switchport', 'crypto map CM'])
+        config = self.running_config()
+        self.assertIn('interface Vlan10\n ip address 198.18.1.1 255.255.255.0\n crypto map CM', config)
+        self.assertIn('interface eth3\n no switchport', config)
+        self.assertEqual(config.count(' crypto map CM'), 2)
+        self.configure(['interface vlan 10', 'no crypto map CM'])
+        self.assertEqual(self.running_config().count(' crypto map CM'), 1)
+
+    def test_tunnel_interface(self):
+        out = self.configure(self.SETUP + ['interface tunnel 0', 'ip address 172.16.0.1 255.255.255.252', 'tunnel source vlan10',
+                                           'tunnel destination 198.18.1.2', 'tunnel protection ipsec profile PROF'])
+        self.assertNotIn('%', out)
+        config = self.running_config()
+        self.assertIn('interface Tunnel0\n ip address 172.16.0.1 255.255.255.252\n tunnel source vlan10\n tunnel destination 198.18.1.2\n tunnel protection ipsec profile PROF', config)
+        self.configure(['interface tunnel 0', 'tunnel mode ipsec ipv4', 'shutdown'])
+        config = self.running_config()
+        self.assertIn(' tunnel mode ipsec ipv4', config)
+        self.assertIn(' shutdown', config.split('interface Tunnel0')[1])
+        self.assertIn('Invalid', self.configure(['interface tunnel 0', 'tunnel mode ipip']))
+        self.configure(['no interface tunnel 0'])
+        self.assertNotIn('interface Tunnel0', self.running_config())
+
+
+class Ikev2CommandTest(CliTestCase):
+    V2 = ['crypto ikev2 proposal P1', 'encryption aes-cbc-256', 'integrity sha256', 'group 14', 'exit',
+          'crypto ikev2 policy POL', 'proposal P1', 'exit',
+          'crypto ikev2 keyring KR', 'peer R2', 'address 198.18.1.2', 'pre-shared-key V2SECRET', 'exit', 'exit',
+          'crypto ikev2 profile PF', 'match identity remote address 198.18.1.2 255.255.255.255', 'authentication remote pre-share',
+          'authentication local pre-share', 'keyring local KR', 'exit']
+
+    def test_ikev2_blocks_and_running_config(self):
+        out = self.configure(self.V2)
+        self.assertNotIn('%', out)
+        self.assertNotIn('Invalid', out)
+        config = self.running_config()
+        self.assertIn('crypto ikev2 proposal P1\n encryption aes-cbc-256\n integrity sha256\n group 14\n!', config)
+        self.assertIn('crypto ikev2 keyring KR\n peer R2\n  address 198.18.1.2\n  pre-shared-key V2SECRET\n!', config)
+        self.assertIn('crypto ikev2 profile PF\n match identity remote address 198.18.1.2 255.255.255.255\n authentication remote pre-share', config)
+
+    def test_set_ikev2_profile_in_crypto_map(self):
+        self.configure(self.V2 + ['crypto ipsec transform-set TS esp-aes esp-sha-hmac', 'exit', 'crypto map CM 10 ipsec-isakmp', 'set ikev2-profile PF'])
+        self.assertIn(' set ikev2-profile PF', self.running_config())
+
+    def test_peer_mode_exits_to_the_keyring(self):
+        self.configure(['crypto ikev2 keyring K', 'peer A', 'exit', 'peer B', 'address 1.1.1.1'])
+        config = self.running_config()
+        self.assertIn(' peer A\n peer B\n  address 1.1.1.1', config)
+
+    def test_mistakes_are_refused(self):
+        out = self.configure(['crypto ikev2 proposal P', 'encryption rc4', 'group 3', 'crypto ikev2 policy Q', 'proposal NOPE'])
+        self.assertEqual(out.count('\n%'), 3, out)
+
+    def test_aggressive_peer(self):
+        self.configure(['crypto isakmp peer address 198.18.1.2', 'set aggressive-mode password AGGRPW', 'set aggressive-mode client-endpoint ipv4-address 198.18.1.1'])
+        config = self.running_config()
+        self.assertIn('crypto isakmp peer address 198.18.1.2\n set aggressive-mode password AGGRPW\n set aggressive-mode client-endpoint ipv4-address 198.18.1.1\n!', config)
+        self.configure(['no crypto isakmp peer address 198.18.1.2'])
+        self.assertNotIn('crypto isakmp peer', self.running_config())
+
+
 class AclCommandTest(CliTestCase):
     def test_named_extended_acl_and_running_config(self):
         out = self.configure(['ip access-list extended WEB', 'permit tcp 10.10.0.0 0.0.0.255 any eq www', 'deny icmp any any echo', '30 permit ip any any'])

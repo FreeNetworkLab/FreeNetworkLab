@@ -369,3 +369,55 @@ Ciscoの書き方は翻訳して渡す。FRRの設定は`write memory`で`startu
 - **ルーティングを使っていなくても効く**（`no ip routing`の間はVLAN間の転送自体が止まっているので、効果が見えるのは`ip routing`の間）。
 - **未対応**：`log`（無視する）、`ip access-class`（VTY）、時間指定、`object-group`、IPv6のACL、`fragments`・`dscp`等のオプション。
 
+
+### NAT（`fnl/l3switch:13`、2026-12-07〜）
+
+| コマンド | 内容 |
+|---|---|
+| `ip nat inside` / `ip nat outside`（SVI・ルーテッドポート） | 変換の内側・外側 |
+| `ip nat inside source static LOCAL GLOBAL` / `… static tcp|udp LOCAL LPORT GLOBAL GPORT` | 静的 NAT・ポートの静的割り当て |
+| `ip nat pool NAME START END netmask M|prefix-length N` | プール |
+| `ip nat inside source list ACL pool NAME|interface IF [overload]` | ACL が permit する送信元を変換（deny は変換しない） |
+| `show ip nat translations` / `show ip nat statistics` / `clear ip nat translation *` | 変換表（conntrack から読む） |
+
+- 解釈と nftables への変換は `nat.py`（ルーターと共通。表は `table ip fnl_nat`）。外側に見せるアドレス（静的の GLOBAL、プールの範囲）は、ARP に答えるよう `lo` に /32 で持たせる。
+- **動的 NAT（overload なし）は近似**：Linux には 1対1 で割り当てるプールが無いので、overload と同じ動き（ポートが衝突した時だけ変える）。
+- 確認：`tools/experiments/nat-test.sh`（16項目）、単体テスト `test_nat.py`。
+- FRR が起動できない環境（`SYS_ADMIN` が無いコンテナ）では、エージェントの周期が約 38 秒に延びる（FRR の起動を毎回やり直すため）。ラボでは `SYS_ADMIN` を付けているので起きない。
+
+### IPsec・GRE・VTI（`fnl/l3switch:13`、2026-12-08〜。strongSwan、`ipsec.py`）
+
+ルーターと同じ書き方（`backend/frr-router/README.md` の「IPsec」）。ここでは swcli の書式：
+
+```
+crypto isakmp policy 10            ! (config-isakmp)#。encryption・hash・authentication・group・lifetime
+crypto isakmp key SECRET address 198.18.1.2
+crypto ipsec transform-set TS esp-aes 256 esp-sha256-hmac     ! (cfg-crypto-trans)#（mode tunnel|transport）
+crypto ipsec profile PROF          ! (ipsec-profile)#
+crypto map CM 10 ipsec-isakmp      ! (config-crypto-map)#：set peer・set transform-set・set pfs・match address ACL
+interface eth2                     ! SVI（interface vlan N）・ルーテッドポートに、crypto map CM
+ crypto map CM
+interface tunnel 0                 ! GRE（素の GRE も）・GRE over IPsec・VTI。(config-if)# 。ip address は A.B.C.D M.M.M.M
+ ip address 172.16.0.1 255.255.255.252
+ tunnel source vlan10              ! アドレスでもよい
+ tunnel destination 198.18.1.2
+ tunnel mode ipsec ipv4            ! VTI にする時だけ
+ tunnel protection ipsec profile PROF
+ ip ospf network point-to-point    ! OSPF・BGP は、いつもの swcli のコマンドで載せられる
+```
+- ACL は、swcli の `access-list N permit ip …`（nftables のパケットフィルタと同じ ACL）を読む。`permit ip` の行だけを守る範囲にする（deny・ポート指定は無視）。
+- `show crypto isakmp sa|policy`・`show crypto ipsec sa|transform-set|profile`・`show crypto map`・`clear crypto sa`。running-config には、interface Tunnel の塊が出る。
+- strongSwan（charon）は、設定がある時だけ起動する。開始は通信が来たら。IKEv1。`bypass-lan` は外してある。
+- IKEv2（`crypto ikev2 proposal/policy/keyring/profile`・`set ikev2-profile`）と、IKEv1 の攻撃モード（`crypto isakmp peer address A`・`set aggressive-mode …`）も、ルーターと同じ書き方（`backend/frr-router/README.md`）。`show crypto ikev2 sa`。
+- 確認：`tools/experiments/l3-ipsec-test.sh`（21項目）・`l3-ipsec-ikev2-test.sh`（9項目）、単体テスト `test_l3.py`（`IpsecCommandTest`・`Ikev2CommandTest`）・`test_ipsec.py`。
+- 同じ時に、`router bgp N` を作る時に `no bgp ebgp-requires-policy` を自動で入れるようにした（FRR 10 の既定では、eBGP が route-map 無しだと経路を交換せず `(Policy)` になる。Cisco とは違う）。running-config には出さない。
+
+### 証明書認証（`fnl/l3switch:13`、2026-12-09〜）
+ルーターと同じ書き方・同じ中身（`backend/frr-router/README.md` の「証明書認証」）。swcli では `crypto key generate rsa label K`・`crypto pki trustpoint TP`（モード `ca-trustpoint`）・`crypto pki server CA1`（モード `cs-server`）・`crypto pki authenticate|enroll TP`、`authentication rsa-sig`（isakmp policy）、`authentication local|remote rsa-sig` と `pki trustpoint`（ikev2 profile）。`show crypto pki trustpoints|certificates|server`、`show crypto key mypubkey rsa`。
+確認：`tools/experiments/l3-ipsec-pki-test.sh`（23項目）。NAT の背後（NAT-T）の通し確認は、ルーターだけで行った（`ipsec.py` は共通）。
+
+### DHCP サーバー（`fnl/l3switch:13`、2026-12-08〜）
+
+`ip dhcp excluded-address A [B]`、`ip dhcp pool NAME`（`(dhcp-config)#` のモード：`network`・`default-router`・`dns-server`・`domain-name`・`lease`）、`show ip dhcp binding`・`show ip dhcp pool [NAME]`・`clear ip dhcp binding *`。
+解釈と dnsmasq の設定は `dhcp.py`（ルーターと共通）。プールのネットワークに入るインターフェース（SVI・ルーテッドポート）だけで配る。設定が変わった時だけ dnsmasq を起動し直す。
+確認：`tools/experiments/l3-dhcp-test.sh`（8項目）。`ip helper-address`（リレー）とは別の機能（同じ機器に両方あってもよいが、同じインターフェースには付けない）。

@@ -2,10 +2,10 @@
 
 ![FreeNetworkLab の画面](docs/img/screenshot.webp)
 
-ブラウザで使える、ネットワーク演習用のシミュレータです。Cisco Modeling Labs（CML）のように、図を描いて、起動して、コンソールから設定できます。
+ブラウザで使える、ネットワーク演習用のシミュレータです。図を描いて、起動して、コンソールから設定できます。
 [containerlab](https://containerlab.dev/) の上で動き、ノードは軽量なコンテナです。
 
-CML Free と違って、複数人が同じサーバーを同時に使えて（Linux アカウントでログイン）、ノード数に上限がありません。
+複数人が同じサーバーを同時に使うことができ、ノード数に上限がありません。
 
 - ノード：ルーター（FRR）、L2・L3 スイッチ（Cisco 風の CLI）、PC、RADIUS サーバー、サーバー（DHCP・DNS・Web・syslog・NTP・TFTP）
 - VLAN、STP、EtherChannel、OSPF・BGP、VRRP、ACL、802.1X、Q-in-Q など

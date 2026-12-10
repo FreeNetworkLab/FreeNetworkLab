@@ -113,17 +113,22 @@ def run_commands(args):
     ext = rtext.Ext()
     ctx = {'mode': 'exec', 'iface': None, 'pool': None}
     plan = []   # (種類, コマンド, その時の状況, こちらの出力)
+    changed = False   # interface e1 → eth1 のように、コマンドを書き換えたか
     for c in cmds:
         kind = rtext.classify(ctx, c.strip())
         out = None
         if kind is None:
-            if ctx['mode'] == 'dhcp':
+            if ctx['mode'] in ('dhcp', 'dhcp6', 'acl6'):
                 ctx = {'mode': 'config', 'iface': None, 'pool': None}   # プールのモードを抜けて、本物へ（Cisco と同じ）
+            fixed = rtext.alias_line(c, lambda n: os.path.exists(f'/sys/class/net/{n}'))   # interface e1 → interface eth1
+            if fixed is not None:
+                c = fixed
+                changed = True
             ctx = track(ctx, c)
         elif kind == 'ours':
             out, ctx = ext.execute(ctx, c.strip())
         plan.append((kind, c, dict(ctx), out))
-    if all(k is None for k, _, _, _ in plan):
+    if not changed and all(k is None for k, _, _, _ in plan):
         exec_real(args)
     code = 0
     real = [c for k, c, _, _ in plan if k is None]

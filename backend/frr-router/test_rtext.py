@@ -212,3 +212,99 @@ class TestDhcp(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AliasInterfaceTest(unittest.TestCase):
+    def have(self, *names):
+        return lambda n: n in names
+
+    def test_aliases_are_turned_into_linux_names(self):
+        ex = self.have('eth1', 'eth2', 'lo')
+        for line, want in (('interface e1', 'interface eth1'), ('int Ethernet 1', 'int eth1'), ('interface gi0/2', 'interface eth2'),
+                           ('  interface Fa1', '  interface eth1'), ('interface e1.10', 'interface eth1.10'), ('no interface e2', 'no interface eth2'),
+                           ('interface ethernet2', 'interface eth2')):
+            self.assertEqual(rtext.alias_interface_line(line, ex), want, line)
+
+    def test_other_lines_are_left_alone(self):
+        ex = self.have('eth1', 'eth2', 'lo')
+        for line in ('interface eth1', 'interface lo', 'interface e9', 'interface vlan10', 'ip address 10.0.0.1/24', 'router ospf', 'description interface e1',
+                     'interface e0', 'show interface e1'):
+            self.assertIsNone(rtext.alias_interface_line(line, ex), line)
+
+    def test_show_ip_interface_brief(self):
+        ex = self.have('eth1')
+        for line in ('show ip interface brief', 'sh ip int br', '  show ip interface brief  '):
+            self.assertEqual(rtext.alias_line(line, ex).strip(), 'show interface brief', line)
+        self.assertIsNone(rtext.alias_line('show ip route', ex))
+        self.assertEqual(rtext.alias_line('interface e1', ex), 'interface eth1')
+
+
+class TestIpv6Router(unittest.TestCase):
+    """ルーターの IPv6 の ACL・DHCPv6（2026-12-10）"""
+
+    def setUp(self):
+        p = os.path.join(_tmp, 'running.json')
+        if os.path.exists(p):
+            os.remove(p)
+        with open(os.environ['FNL_RT_FRR_CONF'], 'w') as f:
+            f.write(FRR)
+        self.ext = rtext.Ext(FakeSys())
+        self.conf = {'mode': 'config', 'iface': None, 'pool': None}
+
+    def configure(self):
+        outs, ctx = run(self.ext, self.conf,
+                        'ipv6 access-list WEB', ' permit tcp any any eq www', ' deny icmp any any echo-request sequence 5', ' permit ipv6 any any', ' exit',
+                        'ipv6 local pool PDP 2001:db8:100::/40 56',
+                        'ipv6 dhcp pool P1', ' address prefix 2001:db8:1::/64', ' prefix-delegation pool PDP', ' dns-server 2001:db8::53', ' domain-name lab.local', ' exit')
+        self.assertEqual([o for o in outs if o], [])
+        self.assertEqual(ctx['mode'], 'config')
+        for line in ('ipv6 traffic-filter WEB in', 'ipv6 dhcp server P1', 'ipv6 dhcp relay destination 2001:db8:12::2'):
+            self.assertEqual(run(self.ext, {'mode': 'config-if', 'iface': 'eth1', 'pool': None}, line)[0], [''])
+
+    def test_classify(self):
+        self.assertEqual(rtext.classify(self.conf, 'ipv6 access-list WEB'), 'ours')
+        self.assertIsNone(rtext.classify(self.conf, 'ipv6 access-list WEB seq 5 permit 2001:db8::/32'))   # FRR の、経路用の ACL
+        self.assertIsNone(rtext.classify(self.conf, 'ipv6 route 2001:db8::/32 2001:db8:12::2'))
+        self.assertIsNone(rtext.classify(self.conf, 'ip route 10.0.0.0/8 10.0.0.1'))
+        self.assertEqual(rtext.classify(self.conf, 'ipv6 dhcp pool P'), 'ours')
+        self.assertEqual(rtext.classify(self.conf, 'ipv6 local pool L 2001:db8::/32 48'), 'ours')
+        self.assertEqual(rtext.classify({'mode': 'acl6', 'pool': 'A'}, 'permit ipv6 any any'), 'ours')
+        self.assertIsNone(rtext.classify({'mode': 'acl6', 'pool': 'A'}, 'router ospf'))
+        self.assertEqual(rtext.classify({'mode': 'dhcp6', 'pool': 'A'}, 'dns-server 2001:db8::1'), 'ours')
+        self.assertEqual(rtext.classify({'mode': 'config-if', 'iface': 'eth1'}, 'ipv6 traffic-filter A in'), 'ours')
+        self.assertIsNone(rtext.classify({'mode': 'config-if', 'iface': 'eth1'}, 'ipv6 nd prefix 2001:db8::/64'))
+        self.assertEqual(rtext.classify({'mode': 'exec'}, 'show ipv6 access-list'), 'ours')
+        self.assertIsNone(rtext.classify({'mode': 'exec'}, 'show ipv6 ospf6 neighbor'))
+        self.assertEqual(rtext.classify({'mode': 'exec'}, 'show ip route'), 'ours')
+        self.assertEqual(rtext.classify({'mode': 'exec'}, 'show ipv6 route'), 'ours')
+
+    def test_running_config_and_roundtrip(self):
+        self.configure()
+        out, _ = self.ext.execute({'mode': 'exec'}, 'show running-config')
+        lines = out.splitlines()
+        for want in ('ipv6 access-list WEB', ' deny icmp any any echo-request sequence 5', ' permit tcp any any eq 80 sequence 10', ' permit ipv6 any any sequence 20',
+                     'ipv6 local pool PDP 2001:db8:100::/40 56', 'ipv6 dhcp pool P1', ' address prefix 2001:db8:1::/64', ' prefix-delegation pool PDP',
+                     ' dns-server 2001:db8::53', ' domain-name lab.local', ' ipv6 traffic-filter WEB in', ' ipv6 dhcp server P1', ' ipv6 dhcp relay destination 2001:db8:12::2'):
+            self.assertIn(want, lines)
+        cfg = rtext.load()
+        rest, got = rtext.split_config(rtext.merge_config(FRR, cfg))
+        self.assertEqual(got['acls6'], cfg['acls6'])
+        self.assertEqual(got['dhcp6'], cfg['dhcp6'])
+        self.assertEqual(got['interfaces']['eth1'], cfg['interfaces']['eth1'])
+        self.assertNotIn('ipv6 access-list', rest)
+        self.assertNotIn('ipv6 dhcp', rest)
+
+    def test_mistakes_and_removal(self):
+        self.configure()
+        outs, _ = run(self.ext, {'mode': 'acl6', 'pool': 'WEB', 'iface': None}, 'permit ip any any', 'permit tcp any')
+        self.assertTrue(all(o.startswith('%') or 'Invalid' in o or 'Incomplete' in o for o in outs), outs)
+        outs, _ = run(self.ext, {'mode': 'dhcp6', 'pool': 'P1', 'iface': None}, 'prefix-delegation pool NOPE')
+        self.assertIn('not defined', outs[0])
+        run(self.ext, {'mode': 'config-if', 'iface': 'eth1', 'pool': None}, 'no ipv6 traffic-filter WEB in', 'no ipv6 dhcp server', 'no ipv6 dhcp relay destination 2001:db8:12::2')
+        self.assertEqual(rtext.load()['interfaces'].get('eth1', {}).get('acl6_in'), None)
+        self.assertNotIn('dhcp6_server', rtext.load()['interfaces'].get('eth1', {}))
+        self.assertNotIn('dhcp6_relay', rtext.load()['interfaces'].get('eth1', {}))
+        run(self.ext, self.conf, 'no ipv6 local pool PDP', 'no ipv6 access-list WEB', 'no ipv6 dhcp pool P1')
+        cfg = rtext.load()
+        self.assertEqual(cfg['acls6'], {})
+        self.assertEqual(cfg['dhcp6'], {})

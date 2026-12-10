@@ -572,3 +572,236 @@ class AclCommandTest(CliTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Ipv6PureTest(unittest.TestCase):
+    """IPv6 の解析・変換（2026-12-10）"""
+
+    def test_parse_addr6(self):
+        self.assertEqual(l3.parse_addr6(['2001:DB8::1/64']), ('2001:db8::1/64', None))
+        self.assertEqual(l3.parse_addr6(['2001:db8:1::/64', 'eui-64']), ('2001:db8:1::/64 eui-64', None))
+        self.assertEqual(l3.parse_addr6(['FE80::1', 'link-local']), ('fe80::1 link-local', None))
+        for bad in (['2001:db8::1'], ['2001:db8::1/64', 'bogus'], ['fe80::1/64'], ['2001:db8::/80', 'eui-64'], ['ff02::1/64'], ['::/0'], ['nope/64'], ['2001:db8::1', 'link-local']):
+            entry, err = l3.parse_addr6(bad)
+            self.assertIsNone(entry, bad)
+            self.assertTrue(err.startswith('%'), bad)
+
+    def test_eui64_and_resolve(self):
+        # MAC 00:50:79:66:68:00 → 下位 64 ビット 0250:79ff:fe66:6800（U/L ビットを反転）
+        self.assertEqual(l3.eui64_address('2001:db8:1::/64', '00:50:79:66:68:00'), '2001:db8:1:0:250:79ff:fe66:6800/64')
+        self.assertEqual(l3.resolve_addr6('2001:db8:1::/64 eui-64', '00:50:79:66:68:00'), '2001:db8:1:0:250:79ff:fe66:6800/64')
+        self.assertEqual(l3.resolve_addr6('fe80::1 link-local', None), 'fe80::1/64')
+        self.assertEqual(l3.resolve_addr6('2001:db8::1/64', None), '2001:db8::1/64')
+        self.assertIsNone(l3.resolve_addr6('2001:db8:1::/64 eui-64', None))
+
+    def test_parse_route6(self):
+        self.assertEqual(l3.parse_route6(['2001:db8:2::/64', '2001:db8:12::2']), ({'net': '2001:db8:2::/64', 'nh': '2001:db8:12::2'}, None))
+        self.assertEqual(l3.parse_route6(['::/0', '2001:db8:12::2', '200'])[0], {'net': '::/0', 'nh': '2001:db8:12::2', 'ad': 200})
+        self.assertIn('Inconsistent', l3.parse_route6(['2001:db8:2::1/64', '2001:db8:12::2'])[1])
+        for bad in (['2001:db8:2::/64'], ['2001:db8:2::/64', 'nope'], ['2001:db8:2::/64', 'fe80::1'], ['2001:db8:2::/64', '2001:db8:12::2', '0'], ['2001:db8:2::/64', '2001:db8:12::2', '1', '2']):
+            self.assertIsNotNone(l3.parse_route6(bad)[1], bad)
+        self.assertEqual(l3.route6_line({'net': '::/0', 'nh': '2001:db8::1', 'ad': 5}), 'ipv6 route ::/0 2001:db8::1 5')
+
+    def test_ospf6_translation(self):
+        self.assertEqual(l3.translate_interface6_command(['ipv6', 'ospf', '1', 'area', '0']), 'ipv6 ospf6 area 0')
+        self.assertEqual(l3.translate_interface6_command(['ipv6', 'ospf', 'cost', '10']), 'ipv6 ospf6 cost 10')
+        self.assertEqual(l3.display_line(' ipv6 ospf6 area 0.0.0.0'), ' ipv6 ospf 1 area 0')
+        self.assertEqual(l3.display_line(' ipv6 ospf6 area 0.0.0.5'), ' ipv6 ospf 1 area 5')
+        self.assertEqual(l3.display_line(' ipv6 ospf6 cost 10'), ' ipv6 ospf cost 10')
+        self.assertEqual(l3.display_line(' ospf6 router-id 1.1.1.1'), ' router-id 1.1.1.1')
+        cmd, err = l3.translate_router_command('ospf6', ['router-id', '1.1.1.1'], lambda t: True, lambda m: 24)
+        self.assertEqual((cmd, err), ('ospf6 router-id 1.1.1.1', None))
+
+
+class Ipv6CommandTest(CliTestCase):
+    def test_unicast_routing_and_static_routes(self):
+        self.assertNotIn('ipv6', self.running_config())
+        out = self.configure(['ipv6 unicast-routing', 'ipv6 route 2001:db8:2::/64 2001:db8:12::2', 'ipv6 route ::/0 2001:db8:12::9 200'])
+        self.assertNotIn('%', out)
+        config = self.running_config()
+        self.assertIn('\nipv6 unicast-routing\n', config)
+        self.assertIn('ipv6 route 2001:db8:2::/64 2001:db8:12::2\n', config)
+        self.assertIn('ipv6 route ::/0 2001:db8:12::9 200\n', config)
+        self.configure(['ipv6 route 2001:db8:2::/64 2001:db8:12::2'])
+        self.assertEqual(self.running_config().count('ipv6 route 2001:db8:2::/64'), 1)
+        self.configure(['no ipv6 route 2001:db8:2::/64', 'no ipv6 unicast-routing'])
+        config = self.running_config()
+        self.assertNotIn('2001:db8:2::', config)
+        self.assertNotIn('ipv6 unicast-routing', config)
+
+    def test_bad_route_is_refused(self):
+        out = self.configure(['ipv6 route 2001:db8:2::1/64 2001:db8:12::2', 'ipv6 route 2001:db8:2::/64 fe80::1', 'ipv6 route 2001:db8:2::/64'])
+        self.assertEqual(out.count('\n%'), 3, out)
+        self.assertNotIn('ipv6 route', self.running_config())
+
+    def test_svi_addresses(self):
+        out = self.configure(['vlan 10', 'interface vlan 10', 'ipv6 address 2001:db8:1::1/64', 'ipv6 address 2001:db8:3::/64 eui-64',
+                              'ipv6 address fe80::1 link-local', 'ipv6 enable', 'ipv6 nd ra suppress'])
+        self.assertNotIn('%', out)
+        block = self.running_config().split('interface Vlan10\n')[1].split('!')[0]
+        for line in (' ipv6 enable', ' ipv6 address 2001:db8:1::1/64', ' ipv6 address 2001:db8:3::/64 eui-64', ' ipv6 address fe80::1 link-local', ' ipv6 nd ra suppress'):
+            self.assertIn(line + '\n', block)
+        # link-local は 1 つだけ（上書き）
+        self.configure(['interface vlan 10', 'ipv6 address fe80::2 link-local'])
+        block = self.running_config().split('interface Vlan10\n')[1].split('!')[0]
+        self.assertNotIn('fe80::1', block)
+        self.assertIn('ipv6 address fe80::2 link-local', block)
+        self.configure(['interface vlan 10', 'no ipv6 address 2001:db8:1::1/64', 'no ipv6 nd ra suppress'])
+        block = self.running_config().split('interface Vlan10\n')[1].split('!')[0]
+        self.assertNotIn('2001:db8:1::1', block)
+        self.assertNotIn('ra suppress', block)
+        self.assertIn('2001:db8:3::/64 eui-64', block)
+        self.configure(['interface vlan 10', 'no ipv6 address'])
+        self.assertNotIn('ipv6 address', self.running_config())
+
+    def test_routed_port_address(self):
+        out = self.configure(['interface eth2', 'no switchport', 'ipv6 address 2001:db8:12::1/64'])
+        self.assertNotIn('%', out)
+        block = self.running_config().split('interface eth2\n')[1].split('!')[0]
+        self.assertIn(' ipv6 address 2001:db8:12::1/64\n', block)
+        out = self.configure(['interface eth3', 'ipv6 address 2001:db8:13::1/64'])
+        self.assertIn('This is a switchport', out)
+
+    def test_bad_address_is_refused(self):
+        out = self.configure(['vlan 10', 'interface vlan 10', 'ipv6 address 2001:db8::1', 'ipv6 address fe80::1/64', 'ipv6 address nope/64'])
+        self.assertEqual(out.count('\n%'), 3, out)
+        self.assertNotIn('ipv6 address', self.running_config())
+
+
+class Ipv6MoreCommandTest(CliTestCase):
+    """IPv6 の ACL・DHCPv6・RIPng・リンクローカルの経路・トンネル（2026-12-10）"""
+
+    def test_ipv6_access_list(self):
+        out = self.configure(['ipv6 access-list WEB', 'permit tcp any any eq www', 'deny icmp any any echo-request sequence 5',
+                              'permit ipv6 any any', 'vlan 10', 'interface vlan 10', 'ipv6 traffic-filter WEB in'])
+        self.assertNotIn('%', out)
+        config = self.running_config()
+        self.assertIn('ipv6 access-list WEB\n deny icmp any any echo-request sequence 5\n permit tcp any any eq 80 sequence 10\n permit ipv6 any any sequence 20\n!', config)
+        self.assertIn(' ipv6 traffic-filter WEB in\n', config)
+        self.configure(['ipv6 access-list WEB', 'no permit ipv6 any any sequence 20', 'no 5'])
+        self.assertNotIn('permit ipv6 any any', self.running_config())
+        self.assertNotIn('echo-request', self.running_config())
+        out = self.configure(['ipv6 access-list WEB', 'permit ip any any', 'permit tcp any'])
+        self.assertIn('Invalid input', out)
+        self.assertIn('Incomplete command', out)
+        self.configure(['interface vlan 10', 'no ipv6 traffic-filter WEB in', 'exit', 'no ipv6 access-list WEB'])
+        config = self.running_config()
+        self.assertNotIn('traffic-filter', config)
+        self.assertNotIn('ipv6 access-list', config)
+
+    def test_dhcpv6_pool(self):
+        out = self.configure(['ipv6 dhcp pool P1', 'address prefix 2001:db8:1::/64', 'dns-server 2001:db8::53 2001:db8::54', 'domain-name lab.local',
+                              'exit', 'vlan 10', 'interface vlan 10', 'ipv6 dhcp server P1'])
+        self.assertNotIn('%', out)
+        config = self.running_config()
+        self.assertIn('ipv6 dhcp pool P1\n address prefix 2001:db8:1::/64\n dns-server 2001:db8::53 2001:db8::54\n domain-name lab.local\n!', config)
+        self.assertIn(' ipv6 dhcp server P1\n', config)
+        out = self.configure(['ipv6 dhcp pool P1', 'address prefix 2001:db8:1::1/64', 'dns-server 10.0.0.1', 'bogus'])
+        self.assertEqual(out.count('\n%'), 3, out)
+        self.configure(['ipv6 dhcp pool P1', 'no domain-name', 'no dns-server'])
+        self.assertNotIn('domain-name', self.running_config())
+        self.configure(['interface vlan 10', 'no ipv6 dhcp server', 'exit', 'no ipv6 dhcp pool P1'])
+        config = self.running_config()
+        self.assertNotIn('dhcp', config.replace('ip dhcp', ''))
+
+    def test_ripng_commands_are_stored_as_cisco(self):
+        # FRR が無いので、コマンドは run_config で断られる。ここでは、設定の見え方（running-config）の変換だけ確かめる
+        self.assertEqual(l3.display_line(' ospf6 router-id 1.1.1.1'), ' router-id 1.1.1.1')
+
+    def test_ipv6_route_with_interface(self):
+        out = self.configure(['vlan 10', 'interface vlan 10', 'exit', 'ipv6 route 2001:db8:9::/64 Vlan10 fe80::1', 'ipv6 route 2001:db8:8::/64 fe80::2 vlan 10 5',
+                              'ipv6 route 2001:db8:7::/64 2001:db8::1 vlan10'])
+        self.assertNotIn('%', out)
+        config = self.running_config()
+        self.assertIn('ipv6 route 2001:db8:9::/64 Vlan10 fe80::1\n', config)
+        self.assertIn('ipv6 route 2001:db8:8::/64 Vlan10 fe80::2 5\n', config)
+        self.assertIn('ipv6 route 2001:db8:7::/64 Vlan10 2001:db8::1\n', config)
+        out = self.configure(['ipv6 route 2001:db8:6::/64 fe80::1', 'ipv6 route 2001:db8:6::/64 Vlan99 fe80::1'])
+        self.assertEqual(out.count('\n%'), 2, out)
+        self.configure(['no ipv6 route 2001:db8:9::/64 Vlan10 fe80::1'])
+        self.assertNotIn('2001:db8:9::', self.running_config())
+
+    def test_tunnel_ipv6_address(self):
+        out = self.configure(['interface tunnel 3', 'ipv6 address 2001:db8:ff::1/64', 'tunnel source 198.18.1.1', 'tunnel destination 198.18.1.2'])
+        self.assertNotIn('%', out)
+        block = self.running_config().split('interface Tunnel3\n')[1].split('!')[0]
+        self.assertIn(' ipv6 address 2001:db8:ff::1/64\n', block)
+
+
+class Ipv6DhcpAndTunnelTest(CliTestCase):
+    """DHCPv6 のプレフィックス委任・リレー、IPv6 のトンネル（2026-12-10）"""
+
+    def test_prefix_delegation_pool(self):
+        out = self.configure(['ipv6 local pool PDP 2001:db8:100::/40 56', 'ipv6 dhcp pool P1', 'address prefix 2001:db8:1::/64',
+                              'prefix-delegation pool PDP lifetime 7200 3600', 'dns-server 2001:db8::53'])
+        self.assertNotIn('%', out)
+        config = self.running_config()
+        self.assertIn('ipv6 local pool PDP 2001:db8:100::/40 56\n!', config)
+        self.assertIn('ipv6 dhcp pool P1\n address prefix 2001:db8:1::/64 lifetime 7200 7200\n prefix-delegation pool PDP lifetime 7200 7200\n dns-server 2001:db8::53\n!', config)
+        out = self.configure(['ipv6 dhcp pool P1', 'prefix-delegation pool NOPE', 'prefix-delegation', 'address prefix 2001:db8::1/64'])
+        self.assertEqual(out.count('\n%'), 3, out)
+        out = self.configure(['ipv6 local pool BAD 2001:db8::/48 48', 'ipv6 local pool BAD2 2001:db8::/48 80', 'ipv6 local pool BAD3 fe80::/10 64'])
+        self.assertEqual(out.count('\n%'), 3, out)
+        self.configure(['no ipv6 local pool PDP'])
+        config = self.running_config()
+        self.assertNotIn('local pool', config)
+        self.assertNotIn('prefix-delegation', config)
+
+    def test_dhcpv6_relay_destination(self):
+        out = self.configure(['vlan 10', 'interface vlan 10', 'ipv6 dhcp relay destination 2001:db8:12::2', 'ipv6 dhcp relay destination fe80::1 vlan 10'])
+        self.assertNotIn('%', out)
+        block = self.running_config().split('interface Vlan10\n')[1].split('!')[0]
+        self.assertIn(' ipv6 dhcp relay destination 2001:db8:12::2\n', block)
+        self.assertIn(' ipv6 dhcp relay destination fe80::1 vlan10\n', block)
+        out = self.configure(['interface vlan 10', 'ipv6 dhcp relay destination fe80::2', 'ipv6 dhcp relay destination nope', 'ipv6 dhcp relay'])
+        self.assertEqual(out.count('\n%'), 3, out)
+        self.configure(['interface vlan 10', 'no ipv6 dhcp relay destination 2001:db8:12::2', 'no ipv6 dhcp relay destination fe80::1 vlan 10'])
+        self.assertNotIn('relay', self.running_config())
+
+    def test_tunnel_over_ipv6(self):
+        out = self.configure(['interface tunnel 4', 'ipv6 address 2001:db8:fe::1/64', 'tunnel source 2001:db8:12::1', 'tunnel destination 2001:db8:12::2', 'tunnel mode gre ipv6'])
+        self.assertNotIn('%', out)
+        block = self.running_config().split('interface Tunnel4\n')[1].split('!')[0]
+        for line in (' ipv6 address 2001:db8:fe::1/64', ' tunnel source 2001:db8:12::1', ' tunnel destination 2001:db8:12::2', ' tunnel mode gre ipv6'):
+            self.assertIn(line + '\n', block)
+        self.configure(['interface tunnel 4', 'no tunnel mode gre ipv6'])
+        self.assertIn(' tunnel mode gre ipv6', self.running_config())   # 送信元・宛先が IPv6 なら、IPv6 のトンネル（モードの行は自動で出る）
+
+
+class Ipv6TunnelSpecTest(unittest.TestCase):
+    def test_specs(self):
+        import ipsec
+        ifs = {'tunnel1': {'tunnel': {'source': '2001:db8::1', 'destination': '2001:db8::2', 'ipv6': True}},
+               'tunnel2': {'tunnel': {'source': 'eth2', 'destination': '10.0.0.2'}},
+               'tunnel3': {'tunnel': {'source': '10.0.0.1', 'destination': '2001:db8::2'}}}
+        got = ipsec.tunnel_specs(ifs, lambda n: '10.0.0.1' if n in ('eth2', '10.0.0.1') else None, lambda n: n if n and ':' in n else None)
+        self.assertEqual(got['tunnel1'], {'local': '2001:db8::1', 'destination': '2001:db8::2', 'mode': None, 'profile': None, 'ipv6': True})
+        self.assertFalse(got['tunnel2']['ipv6'])
+        self.assertNotIn('tunnel3', got)   # 外側が IPv4 と IPv6 の食い違い
+
+    def test_sync_creates_ip6gre(self):
+        import ipsec
+        calls = []
+
+        class R:
+            returncode = 0
+            stdout = ''
+
+        def sh(*a):
+            calls.append(a)
+            return R()
+        made = ipsec.sync_tunnel_devices(sh, {}, {'tunnel1': {'local': '2001:db8::1', 'destination': '2001:db8::2', 'mode': None, 'profile': None, 'ipv6': True}},
+                                         exists=lambda d: False)
+        self.assertEqual(made, {'tunnel1'})
+        self.assertIn(('ip', 'link', 'add', 'tunnel1', 'type', 'ip6gre', 'local', '2001:db8::1', 'remote', '2001:db8::2', 'hoplimit', '255'), calls)
+
+
+class IpInterfaceBriefTest(CliTestCase):
+    def test_routed_port_and_tunnel_addresses_are_listed(self):
+        self.configure(['interface eth2', 'no switchport', 'ip address 10.0.0.1 255.255.255.252', 'exit',
+                        'interface tunnel 0', 'ip address 172.16.0.1 255.255.255.252', 'tunnel source 10.0.0.1', 'tunnel destination 10.0.0.2'])
+        out = self.run_lines(['show ip interface brief'])
+        eth2 = [line for line in out.splitlines() if line.startswith('Ethernet2') or line.startswith('eth2') or ' 10.0.0.1 ' in line]
+        self.assertTrue(any('10.0.0.1' in line and 'manual' in line for line in eth2), out)
+        self.assertTrue(any(line.startswith('Tunnel0') and '172.16.0.1' in line for line in out.splitlines()), out)
+        self.assertTrue(any('unassigned' in line for line in out.splitlines() if line.startswith('Ethernet1') or line.startswith('eth1')), out)

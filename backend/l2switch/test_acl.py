@@ -99,3 +99,34 @@ class FrrMirrorTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Acl6Test(unittest.TestCase):
+    """IPv6 の ACL（2026-12-10）"""
+
+    def test_entries_are_normalized(self):
+        self.assertEqual(acl.entry_text6('permit tcp 2001:DB8:1::/64 any eq www'.split()), ('permit tcp 2001:db8:1::/64 any eq 80', None))
+        self.assertEqual(acl.entry_text6('deny ipv6 host 2001:db8::1 any sequence 5'.split()), ('deny ipv6 host 2001:db8::1 any', 5))
+        self.assertEqual(acl.entry_text6('deny icmp any any echo-request'.split())[0], 'deny icmp any any echo-request')
+        self.assertEqual(acl.entry_text6('permit udp any eq domain any'.split())[0], 'permit udp any eq 53 any')
+
+    def test_mistakes_are_refused(self):
+        for bad in ('permit ip any any', 'permit ipv6 any', 'permit ipv6 10.0.0.0 0.0.0.255 any', 'permit tcp any any bogus', 'permit ipv6 2001:db8::1/64 any',
+                    'permit ipv6 2001:db8:1:: any', 'allow ipv6 any any', 'permit icmp any any echo'):
+            with self.assertRaises(acl.AclError, msg=bad):
+                acl.entry_text6(bad.split())
+
+    def test_nft(self):
+        acls = {'A': {'entries': [{'seq': 10, 'text': 'permit tcp 2001:db8:1::/64 any eq 80'}, {'seq': 20, 'text': 'deny icmp any any echo-request'},
+                                  {'seq': 30, 'text': 'permit ipv6 any host 2001:db8::9'}]}}
+        script = acl.compile_nft6(acls, [('vlan10', 'in', 'A'), ('eth2', 'out', 'A')])
+        self.assertIn('table ip6 fnl_acl6 {', script)
+        self.assertIn('meta l4proto tcp ip6 saddr 2001:db8:1::/64 tcp dport 80 counter return comment "A 10"', script)
+        self.assertIn('icmpv6 type echo-request counter drop comment "A 20"', script)
+        self.assertIn('ip6 daddr 2001:db8::9 counter return comment "A 30"', script)
+        self.assertIn('icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } counter return', script)   # 暗黙の許可（ND）
+        self.assertIn('counter drop comment "A implicit-deny"', script)
+        self.assertIn('iifname "vlan10" jump acl_A', script)
+        self.assertIn('oifname "eth2" jump acl_A', script)
+        self.assertEqual(acl.compile_nft6(acls, []), '')
+        self.assertEqual(acl.compile_nft6(acls, [('vlan10', 'in', 'MISSING')]), '')

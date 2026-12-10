@@ -1,0 +1,33 @@
+#!/bin/sh
+# FNL の PC の DHCPv6 クライアント（udhcpc6）のスクリプト（2026-12-10〜）。dhcp6 コマンドが使う。
+# 受けたアドレスを付け、DNS を /etc/resolv.conf に書く。プレフィックス長は 64 とする（SLAAC のネットワークの標準）。
+# プレフィックスの委任（dhcp6 -p）でもらったプレフィックスは、画面に出し、/run/dhcp6-prefix-ポート に書く
+compress() {   # 0001:0db8:0000:… → 1:db8::…（udhcpc6 は、0 を詰めない形で渡す）
+  a=${1%%/*}
+  case "$1" in */*) len=/${1#*/} ;; *) len= ;; esac
+  a=$(echo "$a" | sed -e 's/\(^\|:\)0*\([0-9a-f]\)/\1\2/g' -e 's/\(:0\)\{2,\}$/::/' -e 's/\(:0\)\{2,\}:/::/' -e 's/^0\(:0\)\{1,\}:/::/')
+  echo "$a$len"
+}
+case "$1" in
+  deconfig)
+    ip link set dev "$interface" up
+    ;;
+  bound|renew|informed|rebound)
+    if [ -n "$ipv6" ]; then
+      ip -6 addr replace "$(compress "$ipv6")/64" dev "$interface"
+    fi
+    if [ -n "$ipv6prefix" ]; then
+      p=$(compress "$ipv6prefix")
+      echo "$p" > "/run/dhcp6-prefix-$interface"
+      echo "prefix delegated: $p"
+    fi
+    if [ -n "$dns" ]; then
+      {
+        if [ -n "$search" ]; then echo "search $search"; elif [ -n "$domain" ]; then echo "search $domain"; fi
+        for d in $dns; do echo "nameserver $(compress "$d")"; done
+      } > /etc/resolv.conf
+    fi
+    ;;
+  leasefail) echo "udhcpc6 failed to get a DHCPv6 lease" >&2 ;;
+esac
+exit 0

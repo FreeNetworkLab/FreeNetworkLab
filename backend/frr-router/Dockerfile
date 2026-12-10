@@ -10,16 +10,19 @@
 #   fnl/frr:6 に、IPsec（crypto isakmp / ipsec / map。strongSwan の charon を、設定がある時だけ起動。ipsec.py）も含める（2026-12-08）
 #   fnl/frr:7（2026-12-10）：コンソールの貼り付けの修正（fnl_pty.py）。複数行の貼り付けで、こちらの独自コマンドが本物に渡って Unknown command になる不具合と、
 #                           画面の幅で折り返す長い行で、いまの行を取り違える不具合を直す。端末の幅の変更も追う
+#   fnl/frr:8（2026-12-10）：IPv6 の ACL（ipv6 access-list・ipv6 traffic-filter）、DHCPv6（ipv6 dhcp pool・server・relay、プレフィックス委任。Kea の kea-dhcp6 と fnl-dhcp6-relay）、
+#                           IPv6 のトランスポートのトンネル（ip6gre）。interface e1 → eth1 の読み替え、show ip interface brief、管理用 eth0 の経路を show ip route に出さない
 #   bypass-lan は外してある（同じセグメントの相手との通信が暗号化されなくなるため。docs/ipsec-spike.md）
 #
-#   docker build -f backend/frr-router/Dockerfile -t fnl/frr:7 .      ← リポジトリのルートで
+#   docker build -f backend/frr-router/Dockerfile -t fnl/frr:8 .      ← リポジトリのルートで
 FROM quay.io/frrouting/frr:10.2.1
-RUN apk add --no-cache lldpd nftables conntrack-tools dnsmasq strongswan \
+RUN apk add --no-cache lldpd nftables conntrack-tools dnsmasq strongswan kea-dhcp6 \
  && printf 'bypass-lan {\n  load = no\n}\n' > /etc/strongswan.d/charon/bypass-lan.conf
 COPY backend/frr-router/fnl-subif-agent backend/frr-router/fnl-start backend/frr-router/fnl-lldpd-start backend/frr-router/fnl-syslog-fwd \
      backend/frr-router/fnl-rt-agent /usr/local/bin/
-COPY backend/frr-router/rtext.py backend/frr-router/fnl_pty.py backend/l2switch/nat.py backend/l2switch/dhcp.py backend/l2switch/ipsec.py backend/l2switch/acl.py /usr/local/lib/fnl/
+COPY backend/frr-router/rtext.py backend/frr-router/fnl_pty.py backend/l2switch/nat.py backend/l2switch/dhcp.py backend/l2switch/ipsec.py backend/l2switch/acl.py backend/l2switch/routeview.py /usr/local/lib/fnl/
 COPY backend/frr-router/fnl-vtysh /usr/local/bin/fnl-vtysh
+COPY backend/l2switch/fnl-dhcp6-relay /usr/local/bin/fnl-dhcp6-relay
 RUN chmod 755 /usr/local/bin/fnl-subif-agent /usr/local/bin/fnl-start /usr/local/bin/fnl-lldpd-start /usr/local/bin/fnl-syslog-fwd \
               /usr/local/bin/fnl-rt-agent /usr/local/bin/fnl-vtysh \
  && mv /usr/bin/vtysh /usr/bin/vtysh.real && ln -s /usr/local/bin/fnl-vtysh /usr/bin/vtysh

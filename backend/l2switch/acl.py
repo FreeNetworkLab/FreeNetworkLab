@@ -322,3 +322,161 @@ def frr_access_list_lines(acls):
             rows.append((entry['seq'], e['action'], target))
         out[name] = rows
     return out
+
+
+# ---- IPv6 ACL（ipv6 access-list、2026-12-10〜）----
+# 設定（cfg['acls6']）：{名前: {'entries': [{'seq': 10, 'text': 'permit tcp 2001:db8::/64 any eq 80'}, …]}}
+# 適用：SVI・ルーテッドポートの acl6_in / acl6_out（ipv6 traffic-filter 名前 in|out）
+# nftables は、IPv4 とは別の表（table ip6 fnl_acl6）にする。Cisco と同じく、終わりの暗黙の拒否の前に、ND（nd-ns・nd-na）を通す
+
+PROTOCOLS6 = ('ipv6', 'icmp', 'tcp', 'udp')
+ICMP6_TYPES = {
+    'echo-request': 'echo-request', 'echo-reply': 'echo-reply', 'nd-ns': 'nd-neighbor-solicit', 'nd-na': 'nd-neighbor-advert',
+    'router-advertisement': 'nd-router-advert', 'router-solicitation': 'nd-router-solicit', 'unreachable': 'destination-unreachable',
+    'time-exceeded': 'time-exceeded', 'packet-too-big': 'packet-too-big', 'redirect': 'nd-redirect',
+}
+
+
+def parse_address6(tokens, i):
+    """tokens[i:] から IPv6 の送信元／宛先を読む。(('any',) | ('net', 'X/長さ'), 次の位置)。host X は X/128"""
+    if i >= len(tokens):
+        raise AclError('Incomplete command.')
+    t = tokens[i].lower()
+    if t == 'any':
+        return ('any',), i + 1
+    try:
+        if t == 'host':
+            if i + 1 >= len(tokens):
+                raise AclError('Incomplete command.')
+            return ('host', str(ipaddress.IPv6Address(tokens[i + 1]))), i + 2
+        if '/' not in tokens[i]:
+            raise AclError("Invalid input detected at '^' marker.")
+        net = ipaddress.IPv6Network(tokens[i], strict=False)
+        if str(ipaddress.IPv6Interface(tokens[i]).ip) != str(net.network_address):
+            raise AclError('Inconsistent address and mask')
+        return ('net', str(net)), i + 1
+    except ValueError:
+        raise AclError("Invalid input detected at '^' marker.")
+
+
+def format_address6(spec):
+    if spec[0] == 'any':
+        return 'any'
+    return f'host {spec[1]}' if spec[0] == 'host' else spec[1]
+
+
+def parse_entry6(tokens):
+    """permit|deny … の1行（IPv6）。(構造化した辞書, 指定した番号|None)。誤りは AclError"""
+    tokens = list(tokens)
+    seq = None
+    if len(tokens) >= 2 and tokens[-2].lower() == 'sequence' and tokens[-1].isdigit():
+        seq = int(tokens[-1])
+        tokens = tokens[:-2]
+    if not tokens or tokens[0].lower() not in ('permit', 'deny'):
+        raise AclError("Invalid input detected at '^' marker.")
+    action = tokens[0].lower()
+    if len(tokens) < 2 or tokens[1].lower() not in PROTOCOLS6:
+        raise AclError("Invalid input detected at '^' marker.")
+    proto = tokens[1].lower()
+    src, i = parse_address6(tokens, 2)
+    sport = None
+    if proto in ('tcp', 'udp'):
+        sport, i = parse_port(tokens, i)
+    dst, i = parse_address6(tokens, i)
+    dport = None
+    if proto in ('tcp', 'udp'):
+        dport, i = parse_port(tokens, i)
+    icmp = None
+    established = False
+    while i < len(tokens):
+        t = tokens[i].lower()
+        if t == 'log':
+            i += 1
+        elif t == 'established' and proto == 'tcp':
+            established = True
+            i += 1
+        elif proto == 'icmp' and t in ICMP6_TYPES and icmp is None:
+            icmp = t
+            i += 1
+        else:
+            raise AclError("Invalid input detected at '^' marker.")
+    return {'action': action, 'proto': proto, 'src': src, 'sport': sport, 'dst': dst, 'dport': dport, 'icmp': icmp, 'established': established}, seq
+
+
+def format_entry6(e):
+    parts = [e['action'], e['proto'], format_address6(e['src'])]
+    if e['sport']:
+        parts.append(format_port(e['sport']))
+    parts.append(format_address6(e['dst']))
+    if e['dport']:
+        parts.append(format_port(e['dport']))
+    if e['icmp']:
+        parts.append(e['icmp'])
+    if e['established']:
+        parts.append('established')
+    return ' '.join(parts)
+
+
+def entry_text6(tokens):
+    """入力から、保存する正規化した文字列と、指定した番号を作る（誤りは AclError）"""
+    e, seq = parse_entry6(tokens)
+    return format_entry6(e), seq
+
+
+def nft_address6(field, spec):
+    if spec[0] == 'any':
+        return None
+    return f'ip6 {field} {spec[1]}'
+
+
+def nft_conditions6(entry):
+    e, _ = parse_entry6(entry['text'].split())
+    conds = []
+    if e['proto'] == 'icmp':
+        conds.append(f'icmpv6 type {ICMP6_TYPES[e["icmp"]]}' if e['icmp'] else 'meta l4proto ipv6-icmp')
+    elif e['proto'] in ('tcp', 'udp'):
+        conds.append(f'meta l4proto {e["proto"]}')
+    for c in (nft_address6('saddr', e['src']), nft_address6('daddr', e['dst']),
+              nft_port(e['proto'], 'sport', e['sport']), nft_port(e['proto'], 'dport', e['dport'])):
+        if c:
+            conds.append(c)
+    if e['established']:
+        conds.append('tcp flags & (ack | rst) != 0')
+    return conds, e['action']
+
+
+def nft_rule6(name, seq, entry):
+    conds, action = nft_conditions6(entry)
+    return ' '.join(conds + ['counter', 'return' if action == 'permit' else 'drop', f'comment "{name} {seq}"'])
+
+
+def compile_nft6(acls, applications):
+    """IPv6 の ACL の nftables のスクリプト（table ip6 fnl_acl6）。何も適用していなければ ''"""
+    apps = [a for a in applications if a[2] in acls]
+    if not apps:
+        return ''
+    used = {}
+    lines = ['table ip6 fnl_acl6 {']
+    for name in sorted({a[2] for a in apps}):
+        lines.append(f'  chain {chain_name(name, used)} {{')
+        for entry in sorted(acls[name]['entries'], key=lambda x: x['seq']):
+            lines.append(f'    {nft_rule6(name, entry["seq"], entry)}')
+        lines.append('    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } counter return')   # Cisco の暗黙の許可（ND）
+        lines.append(f'    counter drop comment "{name} implicit-deny"')
+        lines.append('  }')
+    forward, inp = [], []
+    for dev, direction, name in sorted(apps):
+        chain = chain_name(name, used)
+        if direction == 'in':
+            forward.append(f'iifname "{dev}" jump {chain}')
+            inp.append(f'iifname "{dev}" jump {chain}')
+        else:
+            forward.append(f'oifname "{dev}" jump {chain}')
+    lines.append('  chain forward {\n    type filter hook forward priority 0; policy accept;')
+    lines += [f'    {x}' for x in forward]
+    lines.append('  }')
+    lines.append('  chain input {\n    type filter hook input priority 0; policy accept;')
+    lines += [f'    {x}' for x in inp]
+    lines.append('  }')
+    lines.append('}')
+    return '\n'.join(lines) + '\n'

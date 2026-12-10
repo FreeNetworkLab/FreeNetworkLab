@@ -42,6 +42,13 @@ class IpsecError(Exception):
     pass
 
 
+def _ip6(text):
+    try:
+        return str(ipaddress.IPv6Address(text))
+    except ValueError:
+        raise IpsecError(BAD)
+
+
 def _ip(text):
     try:
         if not re.fullmatch(r'\d+\.\d+\.\d+\.\d+', text):
@@ -369,21 +376,26 @@ def tunnel_set(t, words, negate=False):
         if negate:
             t.pop('source', None)
         else:
-            if len(words) != 2 or not (re.fullmatch(r'\d+\.\d+\.\d+\.\d+', words[1]) or re.fullmatch(r'[A-Za-z][\w./-]{0,14}', words[1])):
+            if len(words) != 2 or not (re.fullmatch(r'\d+\.\d+\.\d+\.\d+', words[1]) or ':' in words[1] or re.fullmatch(r'[A-Za-z][\w./-]{0,14}', words[1])):
                 raise IpsecError('% Incomplete command.' if len(words) < 2 else BAD)
-            t['source'] = _ip(words[1]) if words[1][0].isdigit() else words[1]
+            t['source'] = _ip6(words[1]) if ':' in words[1] else (_ip(words[1]) if words[1][0].isdigit() else words[1])
     elif w[0] == 'destination':
         if negate:
             t.pop('destination', None)
         else:
             if len(words) != 2:
                 raise IpsecError('% Incomplete command.' if len(words) < 2 else BAD)
-            t['destination'] = _ip(words[1])
+            t['destination'] = _ip6(words[1]) if ':' in words[1] else _ip(words[1])
     elif w[0] == 'mode':
         if negate:
             t.pop('mode', None)
+            t.pop('ipv6', None)
         elif w[1:] == ['gre', 'ip']:
             t.pop('mode', None)
+            t.pop('ipv6', None)
+        elif w[1:] == ['gre', 'ipv6']:
+            t.pop('mode', None)
+            t['ipv6'] = True   # GRE を IPv6 で運ぶ（外側が IPv6）
         elif w[1:] == ['ipsec', 'ipv4']:
             t['mode'] = 'ipsec'
         else:
@@ -407,23 +419,33 @@ def tunnel_lines(t):
         out.append(f' tunnel destination {t["destination"]}')
     if t.get('mode') == 'ipsec':
         out.append(' tunnel mode ipsec ipv4')
+    elif t.get('ipv6') or ':' in (t.get('source') or '') or ':' in (t.get('destination') or ''):
+        out.append(' tunnel mode gre ipv6')
     if t.get('profile'):
         out.append(f' tunnel protection ipsec profile {t["profile"]}')
     return out
 
 
-def tunnel_specs(interfaces, addr_of):
-    """cfg['interfaces'] の tunnel から、動かすトンネル {デバイス: {'local','destination','mode','profile'}}。
-    addr_of(source)：tunnel source（アドレスかインターフェース名）のアドレス。引けないものは入れない"""
+def tunnel_specs(interfaces, addr_of, addr6_of=None):
+    """cfg['interfaces'] の tunnel から、動かすトンネル {デバイス: {'local','destination','mode','profile','ipv6'}}。
+    addr_of(source)：tunnel source（アドレスかインターフェース名）の IPv4 アドレス。引けないものは入れない。
+    addr6_of(source)：IPv6 のトンネル（外側が IPv6）の送信元のアドレス。IPv6 のトンネルは、IPsec の保護（profile）・VTI には使えない"""
     out = {}
     for dev in sorted(interfaces):
         t = interfaces[dev].get('tunnel')
         if not t or not t.get('destination'):
             continue
-        local = addr_of(t.get('source'))
-        if not local:
+        v6 = bool(t.get('ipv6')) or ':' in t['destination'] or ':' in (t.get('source') or '')
+        if v6:
+            local = (addr6_of or (lambda name: None))(t.get('source'))
+            if not local or ':' not in t['destination']:
+                continue
+            out[dev] = {'local': local, 'destination': t['destination'], 'mode': None, 'profile': None, 'ipv6': True}
             continue
-        out[dev] = {'local': local, 'destination': t['destination'], 'mode': t.get('mode'), 'profile': t.get('profile')}
+        local = addr_of(t.get('source'))
+        if not local or ':' in t['destination']:
+            continue
+        out[dev] = {'local': local, 'destination': t['destination'], 'mode': t.get('mode'), 'profile': t.get('profile'), 'ipv6': False}
     return out
 
 
@@ -1570,7 +1592,8 @@ def sync_tunnel_devices(sh, state, tunnels, dev_of=lambda addr: 'lo', exists=Non
         vti = t['mode'] == 'ipsec'
         if vti and not t['profile']:
             continue   # VTI は、保護（profile）が無いと意味が無い
-        want[dev] = ('xfrm' if vti else 'gre', t['local'], t['destination'], tunnel_if_id(dev) if vti else 0, bool(t['profile']))
+        kind = 'gre6' if t.get('ipv6') else ('xfrm' if vti else 'gre')
+        want[dev] = (kind, t['local'], t['destination'], tunnel_if_id(dev) if vti else 0, bool(t['profile']))
     for dev in sorted(set(state) - set(want)) + [d for d in want if d in state and state[d] != want[d]]:
         sh('ip', 'link', 'del', dev)
         state.pop(dev, None)
@@ -1581,6 +1604,8 @@ def sync_tunnel_devices(sh, state, tunnels, dev_of=lambda addr: 'lo', exists=Non
             sh('ip', 'link', 'del', dev)
         if kind == 'gre':
             args = ['ip', 'link', 'add', dev, 'type', 'gre', 'local', local, 'remote', dest, 'ttl', '255']
+        elif kind == 'gre6':
+            args = ['ip', 'link', 'add', dev, 'type', 'ip6gre', 'local', local, 'remote', dest, 'hoplimit', '255']
         else:
             args = ['ip', 'link', 'add', dev, 'type', 'xfrm', 'dev', dev_of(local), 'if_id', str(if_id)]
         if sh(*args).returncode != 0:

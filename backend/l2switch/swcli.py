@@ -22,6 +22,7 @@ mstpdが決めたポート状態をカーネルのMST（mst_enabled）のポー�
 カーネルのMSTI 0は設定できないので、CISTはカーネルのMSTI 4094に対応させる（利用者のMSTIは1-4093）。
 BPDUは各ポートの入口（tc）で捨ててブリッジに転送させず、mstpdはその手前でタップして受け取る。
 """
+import ipaddress
 import json
 import os
 import re
@@ -1569,6 +1570,16 @@ def prefix_to_mask(prefix):
     return '.'.join(str((n >> s) & 255) for s in (24, 16, 8, 0))
 
 
+def is_ipv6(text):
+    if '/' in text or '%' in text or ':' not in text:
+        return False
+    try:
+        ipaddress.IPv6Address(text)
+    except ValueError:
+        return False
+    return True
+
+
 def is_ipv4(text):
     parts = text.split('.')
     return len(parts) == 4 and all(p.isascii() and p.isdigit() and 0 <= int(p) <= 255 for p in parts)
@@ -1699,7 +1710,15 @@ def show_ip_interface_brief(cfg):
     for name in all_ports(cfg):
         st = link_status(name, port_view(cfg, name))
         status = 'administratively down' if st == 'disabled' else ('up' if st == 'connected' else 'down')
-        out.append(f'{disp(name):<23}{"unassigned":<16}{"YES":<4}{"unset":<7}{status:<22}{"up" if st == "connected" else "down"}')
+        routed = cfg.get('interfaces', {}).get(name, {})
+        addr = routed['address'].split('/')[0] if routed.get('routed') and routed.get('address') else 'unassigned'   # ルーテッドポート（no switchport）のアドレス
+        out.append(f'{disp(name):<23}{addr:<16}{"YES":<4}{"manual" if addr != "unassigned" else "unset":<7}{status:<22}{"up" if st == "connected" else "down"}')
+    for n in sorted(cfg.get('tunnels', {}), key=int):   # interface Tunnel N（L3 スイッチ）
+        t = cfg['tunnels'][n]
+        dev = f'tunnel{n}'
+        up = bool(t) and not t.get('shutdown') and os.path.exists(f'/sys/class/net/{dev}')
+        addr = t['address'].split('/')[0] if t.get('address') else 'unassigned'
+        out.append(f'{"Tunnel" + n:<23}{addr:<16}{"YES":<4}{"manual" if t.get("address") else "unset":<7}{"up" if up else ("administratively down" if t.get("shutdown") else "down"):<22}{"up" if up else "down"}')
     return '\n'.join(out)
 
 
@@ -2790,6 +2809,7 @@ ARG_CHECK = {
     '<maxage>': lambda t: t.isdigit() and 6 <= int(t) <= 40,
     '<mac>': lambda t: parse_mac(t) is not None,
     '<ip>': is_ipv4,
+    '<ip6>': lambda t: is_ipv6(t),
     '<mask>': lambda t: mask_to_prefix(t) is not None,
     '<count>': lambda t: t.isdigit() and 1 <= int(t) <= 2147483647,
     '<port>': lambda t: t.isdigit() and 1 <= int(t) <= 65535,
@@ -2822,6 +2842,7 @@ ARG_HELP = {
     '<maxage>': ('<6-40>', 'maximum number of seconds the information in a BPDU is valid'),
     '<mac>': ('H.H.H', '48 bit mac address'),
     '<ip>': ('A.B.C.D', 'IP address'),
+    '<ip6>': ('X:X:X:X::X', 'IPv6 address'),
     '<mask>': ('A.B.C.D', 'IP subnet mask'),
     '<count>': ('<1-2147483647>', 'Number of pings'),
     '<port>': ('<1-65535>', 'UDP port number'),
@@ -2879,7 +2900,7 @@ KEYWORD_HELP = {
     'static': 'static keyword', 'address': 'address keyword', 'count': 'Count of MAC addresses',
     'aging-time': 'Set MAC address table entry maximum age', 'logging': 'Modify message logging facilities',
     'console': 'Set console logging parameters', 'ip': 'Global IP configuration subcommands',
-    'default-gateway': 'Specify default gateway (if not routing IP)', 'ping': 'Send echo messages',
+    'default-gateway': 'Specify default gateway (if not routing IP)', 'ping': 'Send echo messages', 'traceroute': 'Trace route to destination',
     'repeat': 'specify repeat count', 'size': 'specify datagram size', 'secret': 'Assign the privileged level secret',
     'password': 'Assign the privileged level password', 'line': 'Configure a terminal line', 'con': 'Primary terminal line',
     'login': 'Enable password checking', 'service': 'Modify use of network based services',
@@ -2971,7 +2992,7 @@ def walk(root, tokens):
     return node, args
 
 
-SUB_MODES = ('interface', 'vlan', 'mst', 'svi', 'line', 'router', 'route-map', 'acl-std', 'acl-ext', 'radius-server', 'dhcp', 'isakmp', 'transform', 'cmap', 'ipprofile', 'tunnel', 'ikev2-proposal', 'ikev2-policy', 'ikev2-keyring', 'ikev2-peer', 'ikev2-profile', 'isakmp-peer', 'pki-trustpoint', 'pki-server')  # router＝router ospf等（プラグイン l3.py、FRRに渡す）
+SUB_MODES = ('interface', 'vlan', 'mst', 'svi', 'line', 'router', 'route-map', 'acl-std', 'acl-ext', 'acl6', 'dhcp6', 'radius-server', 'dhcp', 'isakmp', 'transform', 'cmap', 'ipprofile', 'tunnel', 'ikev2-proposal', 'ikev2-policy', 'ikev2-keyring', 'ikev2-peer', 'ikev2-profile', 'isakmp-peer', 'pki-trustpoint', 'pki-server')  # router＝router ospf等（プラグイン l3.py、FRRに渡す）
 
 
 def filter_output(lines, kind, pattern):
@@ -3067,7 +3088,14 @@ class Cli:
                 (['copy', 'running-config', 'startup-config'], self.do_write, 'Copy to startup configuration'),
                 (['dot1x', 'client-cert', '<word>'], lambda a: self.do_dot1x_client_cert(a[0]), 'Issue a client certificate for EAP-TLS (FNL)'),
                 (['ping', '<ip>'], self.do_ping, 'Send echo messages'),
+                (['ping', '<ip6>'], self.do_ping, 'Send echo messages'),
+                (['ping', 'ipv6', '<ip6>'], self.do_ping, 'IPv6 echo'),
+                (['ping', 'ipv6', '<ip6>', 'repeat', '<count>'], self.do_ping, 'specify repeat count'),
+                (['ping', '<ip6>', 'repeat', '<count>'], self.do_ping, 'specify repeat count'),
                 (['ping', '<ip>', 'repeat', '<count>'], self.do_ping, 'specify repeat count'),
+                (['traceroute', '<ip>'], self.do_traceroute, 'Trace route to destination'),
+                (['traceroute', '<ip6>'], self.do_traceroute, 'Trace route to destination'),
+                (['traceroute', 'ipv6', '<ip6>'], self.do_traceroute, 'Trace route to IPv6 destination'),
                 (['ping', '<ip>', 'size', '<size>'], lambda a: self.do_ping([a[0]], size=int(a[1])), 'specify datagram size'),
                 (['disable'], self.do_disable, 'Turn off privileged commands'),
                 (['clear', 'counters'], self.do_clear_counters, 'Clear counters on all interfaces'),
@@ -3088,6 +3116,11 @@ class Cli:
             'user': [e for e in show if e[0][1] not in ('running-config', 'startup-config')] + [
                 (['enable'], self.do_enable, 'Turn on privileged commands'),
                 (['ping', '<ip>'], self.do_ping, 'Send echo messages'),
+                (['ping', '<ip6>'], self.do_ping, 'Send echo messages'),
+                (['ping', 'ipv6', '<ip6>'], self.do_ping, 'IPv6 echo'),
+                (['traceroute', '<ip>'], self.do_traceroute, 'Trace route to destination'),
+                (['traceroute', '<ip6>'], self.do_traceroute, 'Trace route to destination'),
+                (['traceroute', 'ipv6', '<ip6>'], self.do_traceroute, 'Trace route to IPv6 destination'),
                 (['exit'], self.do_logout, 'Exit from the EXEC'),
                 (['quit'], self.do_logout, 'Exit from the EXEC'),
                 (['logout'], self.do_logout, 'Exit from the EXEC'),
@@ -3516,7 +3549,8 @@ class Cli:
         count = int(a[1]) if len(a) > 1 else 5
         print('Type escape sequence to abort.')
         print(f'Sending {count}, {size}-byte ICMP Echos to {target}, timeout is 2 seconds:')
-        route = sh('ip', '-j', 'route', 'get', target)
+        v6 = ':' in target
+        route = sh('ip', '-j', *(['-6'] if v6 else []), 'route', 'get', target)
         try:
             dev = (json.loads(route.stdout or '[]') or [{}])[0].get('dev')
         except ValueError:
@@ -3529,7 +3563,7 @@ class Cli:
                     ok = False
                     time.sleep(0.2)
                 else:
-                    r = sh('ping', '-c', '1', '-W', '2', '-s', str(max(size - 28, 8)), target)
+                    r = sh('ping', *(['-6'] if v6 else []), '-c', '1', '-W', '2', '-s', str(max(size - (48 if v6 else 28), 8)), target)
                     m = re.search(r'time=([\d.]+) ms', r.stdout)
                     ok = r.returncode == 0 and m is not None
                     if ok:
@@ -3550,6 +3584,53 @@ class Cli:
             ms = [max(1, round(t)) for t in times]
             line += f', round-trip min/avg/max = {min(ms)}/{round(sum(ms) / len(ms))}/{max(ms)} ms'
         print(line)
+
+    def do_traceroute(self, a):
+        """Ciscoの見た目の traceroute（busyboxの traceroute を流す）。管理ネットワーク（eth0）宛ては通さない"""
+        target = a[-1]
+        v6 = ':' in target
+        route = sh('ip', '-j', *(['-6'] if v6 else []), 'route', 'get', target)
+        try:
+            dev = (json.loads(route.stdout or '[]') or [{}])[0].get('dev')
+        except ValueError:
+            dev = None
+        print('Type escape sequence to abort.')
+        print(f'Tracing the route to {target}')
+        print()
+        if dev is None or dev == 'eth0':
+            print('% Network is unreachable')
+            return
+        proc = subprocess.Popen(['traceroute', *(['-6'] if v6 else []), '-n', '-q', '3', '-w', '2', '-m', '30', target],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            for line in proc.stdout:
+                m = re.match(r'\s*(\d+)\s+(.*)', line)
+                if not m:
+                    continue
+                parts, out, shown = m.group(2).split(), [], None
+                i = 0
+                while i < len(parts):
+                    tok = parts[i]
+                    if tok == '*':
+                        out.append('*')
+                    elif tok == 'ms':
+                        pass
+                    elif re.fullmatch(r'[\d.]+', tok) and i + 1 < len(parts) and parts[i + 1] == 'ms':
+                        out.append(f'{max(1, round(float(tok)))} msec')
+                    elif ':' in tok or re.fullmatch(r'\d+\.\d+\.\d+\.\d+', tok):
+                        if tok != shown:
+                            out.append(tok.upper() if ':' in tok else tok)
+                            shown = tok
+                    elif tok.startswith('!'):
+                        out.append(tok)
+                    i += 1
+                print(f'{int(m.group(1)):>3} ' + ' '.join(out))
+                sys.stdout.flush()
+        except KeyboardInterrupt:
+            proc.kill()
+        finally:
+            proc.stdout.close()
+            proc.wait()
 
     def mac_show_entries(self):
         """show mac address-table [dynamic|static] [address M | interface X | vlan N] / count / aging-time"""
@@ -4102,7 +4183,7 @@ class Cli:
         host = self.cfg()['hostname']
         return {'exec': f'{host}#', 'config': f'{host}(config)#', 'interface': f'{host}(config-if)#',
                 'vlan': f'{host}(config-vlan)#', 'mst': f'{host}(config-mst)#', 'svi': f'{host}(config-if)#',
-                'line': f'{host}(config-line)#', 'router': f'{host}(config-router)#', 'route-map': f'{host}(config-route-map)#', 'acl-std': f'{host}(config-std-nacl)#', 'acl-ext': f'{host}(config-ext-nacl)#', 'radius-server': f'{host}(config-radius-server)#', 'dhcp': f'{host}(dhcp-config)#', 'isakmp': f'{host}(config-isakmp)#', 'transform': f'{host}(cfg-crypto-trans)#', 'cmap': f'{host}(config-crypto-map)#', 'ipprofile': f'{host}(ipsec-profile)#', 'tunnel': f'{host}(config-if)#', 'ikev2-proposal': f'{host}(config-ikev2-proposal)#', 'ikev2-policy': f'{host}(config-ikev2-policy)#',
+                'line': f'{host}(config-line)#', 'router': f'{host}(config-router)#', 'route-map': f'{host}(config-route-map)#', 'acl-std': f'{host}(config-std-nacl)#', 'acl-ext': f'{host}(config-ext-nacl)#', 'acl6': f'{host}(config-ipv6-acl)#', 'dhcp6': f'{host}(config-dhcpv6)#', 'radius-server': f'{host}(config-radius-server)#', 'dhcp': f'{host}(dhcp-config)#', 'isakmp': f'{host}(config-isakmp)#', 'transform': f'{host}(cfg-crypto-trans)#', 'cmap': f'{host}(config-crypto-map)#', 'ipprofile': f'{host}(ipsec-profile)#', 'tunnel': f'{host}(config-if)#', 'ikev2-proposal': f'{host}(config-ikev2-proposal)#', 'ikev2-policy': f'{host}(config-ikev2-policy)#',
                 'ikev2-keyring': f'{host}(config-ikev2-keyring)#', 'ikev2-peer': f'{host}(config-ikev2-keyring-peer)#', 'ikev2-profile': f'{host}(config-ikev2-profile)#',
                 'isakmp-peer': f'{host}(config-isakmp-peer)#', 'pki-trustpoint': f'{host}(ca-trustpoint)#', 'pki-server': f'{host}(cs-server)#', 'user': f'{host}>'}[self.mode]
 

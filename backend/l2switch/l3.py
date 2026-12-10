@@ -23,6 +23,7 @@ fnl/l3switch のイメージにだけ入れる。swcliは起動時に `import l3
   interfaces[<ethN>]: {"routed": true, "address": "10.0.0.1/30"}   （ルーテッドポート）
 """
 import ipaddress
+import json
 import os
 import re
 import subprocess
@@ -32,12 +33,15 @@ import acl
 import dhcp
 import ipsec
 import nat
+import routeview
 
 FRR_DAEMONS = '/etc/frr/daemons'
 FRR_CONF = '/etc/frr/frr.conf'
 FRR_VTYSH_CONF = '/etc/frr/vtysh.conf'
 DHCP_CONF = '/run/fnl-dhcp.conf'
 DHCP_LEASES = '/run/fnl-dhcp.leases'
+KEA6_CONF = '/run/kea/fnl-dhcp6.conf'
+KEA6_LEASES = '/var/lib/kea/fnl-dhcp6.leases'
 FRR_INIT = '/usr/lib/frr/frrinit.sh'
 NFT_TABLE = 'fnl_l3'
 ROUTE_CHECK_SEC = 5
@@ -46,6 +50,127 @@ FRR_WAIT_SEC = 10
 FRR_LOG = '/run/fnl-switch/frr-init.log'
 
 NOT_ENABLED = 'Default gateway is not set'
+
+
+# ---- IPv6（2026-12-10〜） ----
+# 設定のキー：ipv6_routing（ipv6 unicast-routing）、routes6（ipv6 route）、
+#   SVI・ルーテッドポートの下：addr6（['2001:db8::1/64', '2001:db8:1::/64 eui-64', 'fe80::1 link-local']）、ipv6_enable、ra_suppress
+LINK_LOCAL_NET = ipaddress.IPv6Network('fe80::/10')
+
+
+def parse_addr6(tokens):
+    """ipv6 address の引数（X:X::X/長さ、X:X::/長さ eui-64、X:X::X link-local）を、保存する文字列にする。(文字列, エラー文)"""
+    bad = "% Invalid input detected at '^' marker."
+    if not tokens:
+        return None, '% Incomplete command.'
+    kind = tokens[1].lower() if len(tokens) > 1 else None
+    if len(tokens) > 2 or kind not in (None, 'eui-64', 'link-local'):
+        return None, bad
+    text = tokens[0]
+    try:
+        if kind == 'link-local':
+            if '/' in text:
+                return None, bad
+            ip = ipaddress.IPv6Address(text)
+            if ip not in LINK_LOCAL_NET:
+                return None, '% Invalid link-local address'
+            return f'{ip} link-local', None
+        if '/' not in text:
+            return None, '% Incomplete command.'
+        itf = ipaddress.IPv6Interface(text)
+        if itf.ip.is_multicast or itf.ip.is_unspecified or itf.ip.is_loopback or itf.network.prefixlen == 0:
+            return None, '% Invalid IPv6 address'
+        if itf.ip in LINK_LOCAL_NET:
+            return None, '% Link-local address needs the link-local keyword'
+        if kind == 'eui-64':
+            if itf.network.prefixlen > 64:
+                return None, '% Prefix length must be 64 or less for EUI-64'
+            return f'{itf.network} eui-64', None
+        return f'{itf.ip}/{itf.network.prefixlen}', None
+    except ValueError:
+        return None, bad
+
+
+def eui64_address(prefix_net, mac):
+    """prefix（ネットワーク）に、MAC から作った EUI-64 の下位 64 ビットを付けた 'アドレス/長さ'"""
+    b = bytearray(int(x, 16) for x in mac.split(':'))
+    b[0] ^= 2
+    low = int.from_bytes(bytes(b[:3]) + b'\xff\xfe' + bytes(b[3:]), 'big')
+    net = ipaddress.IPv6Network(prefix_net)
+    return f'{ipaddress.IPv6Address(int(net.network_address) | low)}/{net.prefixlen}'
+
+
+def resolve_addr6(entry, mac):
+    """保存した文字列を、カーネルに付ける 'アドレス/長さ' にする。MAC が分からない EUI-64 は None"""
+    parts = entry.split()
+    if len(parts) == 2 and parts[1] == 'link-local':
+        return f'{parts[0]}/64'
+    if len(parts) == 2:
+        try:
+            return eui64_address(parts[0], mac) if mac else None
+        except ValueError:
+            return None   # MAC を持たないデバイス（トンネル）
+    return entry
+
+
+def parse_route6(tokens, devices=None):
+    """ipv6 route の引数 → ({'net','nh','if','ad'}, エラー文)。
+    書き方：NET NH / NET NH IF / NET IF NH（Cisco）/ 末尾に距離。リンクローカルの次のホップは、インターフェースが要る。
+    devices：使えるデバイス名の集まり（None なら確かめない）"""
+    bad = "% Invalid input detected at '^' marker."
+    if len(tokens) < 2:
+        return None, '% Incomplete command.'
+    try:
+        net = ipaddress.IPv6Network(tokens[0], strict=True)
+    except ValueError as e:
+        return None, '% Inconsistent address and mask' if 'host bits' in str(e) else bad
+    nh = dev = ad = None
+    for t in join_vlan_names(tokens[1:]):
+        if t.isascii() and t.isdigit():
+            if ad is not None or nh is None and dev is None:
+                return None, bad
+            if not 1 <= int(t) <= 255:
+                return None, bad
+            ad = int(t)
+            continue
+        try:
+            addr = ipaddress.IPv6Address(t)
+        except ValueError:
+            if dev is not None or ad is not None:
+                return None, bad
+            dev = t.lower() if re.fullmatch(r'(?i)vlan\d+', t) else t
+            continue
+        if nh is not None or ad is not None:
+            return None, bad
+        nh = addr
+    if nh is None:
+        return None, '% Incomplete command. Give the next hop (an IPv6 address).'
+    if dev is not None and devices is not None and dev not in devices:
+        return None, f'% Invalid interface {dev}'
+    if nh in LINK_LOCAL_NET and dev is None:
+        return None, '% A link-local next hop needs an interface (ipv6 route X:X::/N fe80::1 vlan10)'
+    ent = {'net': str(net), 'nh': str(nh)}
+    if dev:
+        ent['if'] = dev
+    if ad:
+        ent['ad'] = ad
+    return ent, None
+
+
+def route6_key(r):
+    return (r['net'], r['nh'], r.get('if'))
+
+
+def route6_line(r):
+    """running-config の書き方（Cisco：インターフェースは次のホップの前）"""
+    dev = r.get('if')
+    label = ('Vlan' + dev[4:]) if dev and dev.startswith('vlan') else dev
+    return f'ipv6 route {r["net"]} ' + (f'{label} ' if label else '') + r['nh'] + (f' {r["ad"]}' if r.get('ad') else '')
+
+
+def frr_route6_command(r):
+    """FRR に渡す書き方"""
+    return f'ipv6 route {r["net"]} {r["nh"]}' + (f' {r["if"]}' if r.get('if') else '') + (f' {r["ad"]}' if r.get('ad') else '')
 
 
 def parse_net(ip, mask, mask_to_prefix, is_ipv4):
@@ -62,7 +187,7 @@ def parse_net(ip, mask, mask_to_prefix, is_ipv4):
 # ---- Cisco風の書き方 ⇄ FRRの書き方（コンテナの外でもテストできる純粋な関数） ----
 
 KEEP_PREFIXES = ('router ', 'interface ', 'route-map ', 'ip prefix-list ', 'ipv6 prefix-list ', 'ip as-path ', 'ip community-list ', 'bfd')  # access-list はACL（acl.py）の写しなので除く
-ROUTER_PROTOCOLS = ('ospf', 'bgp', 'rip')
+ROUTER_PROTOCOLS = ('ospf', 'ospf6', 'ripng', 'bgp', 'rip')
 SINGLE_LINE_PREFIXES = ('ip prefix-list ', 'ip as-path ', 'ip community-list ')
 
 
@@ -124,6 +249,9 @@ def translate_router_command(proto, tokens, is_ipv4, mask_to_prefix):
             body = ['ospf', 'router-id'] + body[1:]
         elif head == 'redistribute':
             body = [t for t in body if t.lower() != 'subnets']
+    elif proto == 'ospf6':
+        if head == 'router-id':
+            body = ['ospf6', 'router-id'] + body[1:]
     elif proto == 'bgp':
         if head == 'network' and len(body) >= 2 and '/' not in body[1]:
             # network 10.10.1.0 mask 255.255.255.0 → network 10.10.1.0/24（maskを省くとクラスフルだが、FRRにはその形が無いので断る）
@@ -153,6 +281,16 @@ def translate_interface_command(tokens):
     body = list(tokens)
     if len(body) >= 5 and body[0:2] == ['ip', 'ospf'] and body[2].isdigit() and body[3].lower() == 'area':
         body = ['ip', 'ospf', 'area', body[4]]
+    return ' '.join(body)
+
+
+def translate_interface6_command(tokens):
+    """interface の中の ipv6 ospf … をFRRのコマンドにする（ipv6 ospf 1 area 0 → ipv6 ospf6 area 0。ipv6 ospf cost 10 → ipv6 ospf6 cost 10）"""
+    body = list(tokens)
+    if len(body) >= 5 and body[0:2] == ['ipv6', 'ospf'] and body[2].isdigit() and body[3].lower() == 'area':
+        return f'ipv6 ospf6 area {body[4]}'
+    if body[0:2] == ['ipv6', 'ospf']:
+        body[1] = 'ospf6'
     return ' '.join(body)
 
 
@@ -294,7 +432,7 @@ def parse_frr_config(text):
                 if out:
                     out.append('!')
                 out.append(raw)
-        elif keep:
+        elif keep and raw.strip() != 'no ipv6 nd suppress-ra':   # RA は、こちらが自動で付ける（sync_ra）。設定には写さない
             out.append(raw)
     return out
 
@@ -333,6 +471,18 @@ def display_line(line, proto=None):
     m = re.fullmatch(r'(\s*)ip ospf area (\S+)', line)
     if m:
         return f'{m.group(1)}ip ospf 1 area {m.group(2)}'
+    m = re.fullmatch(r'(\s*)ipv6 ospf6 area (\S+)', line)
+    if m:
+        area = m.group(2)
+        if re.fullmatch(r'0\.0\.0\.\d+', area):
+            area = str(int(area.split('.')[-1]))   # FRR は 0.0.0.0 と出す
+        return f'{m.group(1)}ipv6 ospf 1 area {area}'
+    m = re.fullmatch(r'(\s*)ipv6 ospf6 (.*)', line)
+    if m:
+        return f'{m.group(1)}ipv6 ospf {m.group(2)}'
+    m = re.fullmatch(r'(\s*)ospf6 router-id (\S+)', line)
+    if m:
+        return f'{m.group(1)}router-id {m.group(2)}'
     return line
 
 
@@ -353,9 +503,14 @@ class L3Plugin:
     def __init__(self, sw):
         self.sw = sw  # swcli自身（関数・値の参照用）
         self.routed_prev = set()
+        self.ll_added = {}   # デバイス → こちらが付けたリンクローカル（消してよいのはこれだけ）
         self.forward_state = None
         self.dhcp_state = None
         self.acl_state = None
+        self.acl6_state = None
+        self.kea6_conf = None
+        self.kea6_started = 0.0
+        self.relay6_state = None
         self.nat_state = None
         self.nat_aliases = set()
         self.dnsmasq_conf = None
@@ -371,6 +526,19 @@ class L3Plugin:
         return bool(cfg.get('ip_routing'))
 
     @staticmethod
+    def routing6(cfg):
+        return bool(cfg.get('ipv6_routing'))
+
+    @classmethod
+    def any_routing(cls, cfg):
+        """FRR を動かすか（IPv4・IPv6 のどちらかの経路制御が入っている）"""
+        return cls.routing(cfg) or cls.routing6(cfg)
+
+    @staticmethod
+    def routes6(cfg):
+        return [r for r in cfg.get('routes6', []) if isinstance(r, dict) and r.get('net') and r.get('nh')]
+
+    @staticmethod
     def routes(cfg):
         return [r for r in cfg.get('routes', []) if isinstance(r, dict) and r.get('net') and r.get('nh')]
 
@@ -381,6 +549,8 @@ class L3Plugin:
     # ---- running-config ----
     def global_lines(self, cfg):
         out = ['ip routing', '!'] if self.routing(cfg) else []
+        if self.routing6(cfg):
+            out += ['ipv6 unicast-routing', '!']
         tracks = cfg.get('tracks', {})
         for tid in sorted(tracks, key=int):
             out.append(track_running_line(tid, tracks[tid]))
@@ -410,9 +580,12 @@ class L3Plugin:
             net = ipaddress.ip_network(r['net'])
             out.append(f'ip route {net.network_address} {net.netmask} {r["nh"]}')
         out = out + ['!'] if out else []
+        v6 = [route6_line(r) for r in self.routes6(cfg)]
+        out += v6 + ['!'] if v6 else []
         out += self.acl_lines(cfg)
         out += nat.config_lines(cfg.get('nat', {}), self.nat_iface_name)
         out += dhcp.config_lines(cfg.get('dhcp', {}))
+        out += dhcp.config_lines6(cfg.get('dhcp6', {}))
         out += ipsec.config_lines(cfg.get('ipsec', {}))
         out += self.tunnel_lines(cfg)
         # interface vlan N と ルーテッドポートの塊は、swcliの interface の下に出すので、ここでは出さない
@@ -428,10 +601,11 @@ class L3Plugin:
             if kind:
                 out.append(stanza[0])
                 continue
-            head = 'router ospf 1' if stanza[0] == 'router ospf' else stanza[0]
+            head = {'router ospf': 'router ospf 1', 'router ospf6': 'ipv6 router ospf 1', 'router ripng': f'ipv6 router rip {cfg.get("ripng_name", "1")}'}.get(stanza[0], stanza[0])
             words = stanza[0].split()
             proto = words[1] if words[0] == 'router' and len(words) > 1 else None
-            out += [head] + [display_line(x, proto) for x in stanza[1:] if not (proto == 'bgp' and x.strip() == 'no bgp ebgp-requires-policy')] + ['!']
+            hidden = lambda x: (proto == 'bgp' and x.strip() == 'no bgp ebgp-requires-policy') or (proto == 'ripng' and x.strip().startswith('network '))   # ripng の network は、interface の下の ipv6 rip NAME enable で見せる
+            out += [head] + [display_line(x, proto) for x in stanza[1:] if not hidden(x)] + ['!']
         if run_kind:
             out.append('!')
         return out
@@ -463,6 +637,9 @@ class L3Plugin:
     def holder_of(cfg, dev):
         """SVI・ルーテッドポートの設定の辞書（helpers・acl_in・acl_out を持つ）"""
         m = re.fullmatch(r'vlan(\d+)', dev)
+        t = re.fullmatch(r'tunnel(\d+)', dev)
+        if t:
+            return cfg.get('tunnels', {}).get(t.group(1), {})
         return cfg.get('svi', {}).get(m.group(1), {}) if m else cfg.get('interfaces', {}).get(dev, {})
 
     def helpers_of(self, cfg, dev):
@@ -481,6 +658,10 @@ class L3Plugin:
                 out.append(f'ip access-list {a["type"]} {name}')
                 out += [f' {e["seq"]} {e["text"]}' for e in entries]
                 out.append('!')
+        for name in sorted(cfg.get('acls6', {})):
+            out.append(f'ipv6 access-list {name}')
+            out += [f' {e["text"]} sequence {e["seq"]}' for e in sorted(cfg['acls6'][name]['entries'], key=lambda e: e['seq'])]
+            out.append('!')
         if out and out[-1] != '!':
             out.append('!')
         return out
@@ -501,13 +682,44 @@ class L3Plugin:
                 out.append(f'    {e["seq"]} {e["text"]}' + (f' ({hits} matches)' if hits else ''))
         return '\n'.join(out)
 
+    def show_acls6(self, cfg, only=None):
+        counters = {}
+        dump = self.sw.sh('nft', 'list', 'table', 'ip6', 'fnl_acl6')
+        if dump.returncode == 0:
+            counters = acl.parse_counters(dump.stdout)
+        out = []
+        for name in sorted(cfg.get('acls6', {})):
+            if only and name != only:
+                continue
+            out.append(f'IPv6 access list {name}')
+            for e in sorted(cfg['acls6'][name]['entries'], key=lambda e: e['seq']):
+                hits = counters.get((name, e['seq']), 0)
+                out.append(f'    {e["text"]} sequence {e["seq"]}' + (f' ({hits} matches)' if hits else ''))
+        return '\n'.join(out)
+
     def interface_extra_lines(self, cfg, dev):
         """interface <dev> の下に出す設定：ip helper-address（swcliの設定）と、FRRの設定（ip ospf cost、vrrp 等）"""
         lines = []
+        holder6 = self.holder_of(cfg, dev)
+        if holder6.get('ipv6_enable'):
+            lines.append(' ipv6 enable')
+        lines += [f' ipv6 address {e}' for e in holder6.get('addr6', [])]
+        if dev in self.ripng_devices(cfg):
+            lines.append(f' ipv6 rip {cfg.get("ripng_name", "1")} enable')
+        if holder6.get('ra_suppress'):
+            lines.append(' ipv6 nd ra suppress')
         for direction in ('in', 'out'):
             name = self.holder_of(cfg, dev).get('acl_' + direction)
             if name:
                 lines.append(f' ip access-group {name} {direction}')
+        for direction in ('in', 'out'):
+            name = self.holder_of(cfg, dev).get('acl6_' + direction)
+            if name:
+                lines.append(f' ipv6 traffic-filter {name} {direction}')
+        for dest in self.holder_of(cfg, dev).get('dhcp6_relay', []):
+            lines.append(f' ipv6 dhcp relay destination {dest.replace("%", " ")}')
+        if self.holder_of(cfg, dev).get('dhcp6_server'):
+            lines.append(f' ipv6 dhcp server {self.holder_of(cfg, dev)["dhcp6_server"]}')
         if self.holder_of(cfg, dev).get('nat'):
             lines.append(f' ip nat {self.holder_of(cfg, dev)["nat"]}')
         if self.holder_of(cfg, dev).get('crypto_map'):
@@ -569,6 +781,55 @@ class L3Plugin:
                     cfg['routes'] = routes
                 else:
                     cfg.pop('routes', None)
+
+            cli.modify(change)
+
+        def set_routing6(on):
+            def fn(_args):
+                def change(cfg):
+                    if on:
+                        cfg['ipv6_routing'] = True
+                    else:
+                        cfg.pop('ipv6_routing', None)
+
+                cli.modify(change)
+
+            return fn
+
+        def add_route6(a):
+            ent, err = parse_route6(a[0].split(), set(self.l3_devices(cli.cfg(), self.routed_ports(cli.cfg()))))
+            if err:
+                print(err)
+                return
+
+            def change(cfg):
+                routes = [r for r in cfg.get('routes6', []) if route6_key(r) != route6_key(ent)]
+                routes.append(ent)
+                cfg['routes6'] = routes
+
+            cli.modify(change)
+
+        def del_route6(a):
+            tokens = a[0].split()
+            try:
+                net = str(ipaddress.IPv6Network(tokens[0], strict=True))
+            except ValueError:
+                print("% Invalid input detected at '^' marker.")
+                return
+            nh = None
+            if len(tokens) > 1:
+                ent, err = parse_route6(tokens)
+                if err:
+                    print(err)
+                    return
+                nh = route6_key(ent)
+
+            def change(cfg):
+                routes = [r for r in cfg.get('routes6', []) if not (r.get('net') == net and (nh is None or route6_key(r) == nh))]
+                if routes:
+                    cfg['routes6'] = routes
+                else:
+                    cfg.pop('routes6', None)
 
             cli.modify(change)
 
@@ -644,6 +905,19 @@ class L3Plugin:
             (['show', 'ip', 'protocols'], frr_show('show ip protocols'), 'IP routing protocol process parameters and statistics'),
             (['show', 'ip', 'prefix-list'], frr_show('show ip prefix-list'), 'List IP prefix lists'),
             (['show', 'ip', 'prefix-list', '<line>'], frr_show('show ip prefix-list'), 'List IP prefix lists'),
+            (['show', 'ipv6', 'route'], frr_show('show ipv6 route'), 'IPv6 routing table'),
+            (['show', 'ipv6', 'route', '<line>'], frr_show('show ipv6 route'), 'IPv6 routing table'),
+            (['show', 'ipv6', 'rip'], frr_show('show ipv6 ripng'), 'IPv6 RIP information'),
+            (['show', 'ipv6', 'rip', 'database'], frr_show('show ipv6 ripng'), 'IPv6 RIP database'),
+            (['show', 'ipv6', 'ospf', 'neighbor'], frr_show('show ipv6 ospf6 neighbor'), 'OSPFv3 neighbor information'),
+            (['show', 'ipv6', 'ospf', 'interface'], frr_show('show ipv6 ospf6 interface'), 'OSPFv3 interface information'),
+            (['show', 'ipv6', 'ospf', 'interface', '<line>'], frr_show('show ipv6 ospf6 interface'), 'OSPFv3 interface information'),
+            (['show', 'ipv6', 'ospf', 'database'], frr_show('show ipv6 ospf6 database'), 'OSPFv3 link state database'),
+            (['show', 'ipv6', 'ospf'], frr_show('show ipv6 ospf6'), 'OSPFv3 information'),
+            (['show', 'ipv6', 'interface'], lambda a: print(self.show_ipv6_interface(cli.cfg(), None)), 'IPv6 interface status and configuration'),
+            (['show', 'ipv6', 'interface', '<line>'], lambda a: print(self.show_ipv6_interface(cli.cfg(), a[0])), 'IPv6 interface status and configuration'),
+            (['show', 'ipv6', 'interface', 'brief'], lambda a: print(self.show_ipv6_interface_brief(cli.cfg())), 'Brief summary of IPv6 status and configuration'),
+            (['show', 'ipv6', 'neighbors'], lambda a: print(self.show_ipv6_neighbors(cli.cfg())), 'IPv6 neighbor discovery cache information'),
             (['show', 'vrrp'], show_vrrp, 'VRRP information'),
             (['show', 'vrrp', 'brief'], show_vrrp, 'VRRP information'),
             (['show', 'vrrp', '<line>'], show_vrrp, 'VRRP information'),
@@ -653,8 +927,10 @@ class L3Plugin:
             (['show', 'route-map', '<line>'], frr_show('show route-map'), 'route-map information'),
         ]
 
-        def enter_router(proto):
+        def enter_router(proto, name=False):
             def fn(a):
+                if name and a:
+                    cli.modify(lambda cfg: cfg.__setitem__('ripng_name', a[0]))
                 head = f'router {proto}' + (f' {a[0]}' if proto == 'bgp' and a else '')
                 is_new = not any(st[0] == head for st in split_stanzas(cli.cfg().get('frr', [])))
                 if self.run_config(cli, [], head):
@@ -747,6 +1023,117 @@ class L3Plugin:
                 if dev is None:
                     return
                 command = translate_interface_command(['ip', 'ospf'] + a[0].split())
+                self.run_config(cli, [f'interface {dev}'], ('no ' if negate else '') + command)
+
+            return fn
+
+        def holder_rw(cfg, dev):
+            m = re.fullmatch(r'vlan(\d+)', dev)
+            t = re.fullmatch(r'tunnel(\d+)', dev)
+            if t:
+                return cfg.setdefault('tunnels', {}).setdefault(t.group(1), {})
+            if m:
+                return cfg.setdefault('svi', {}).setdefault(m.group(1), {})
+            return sw.port_cfg(cfg, dev)
+
+        def iface6_device():
+            return iface_device()
+
+        def ip6_address(a):
+            dev = iface6_device()
+            if dev is None:
+                return
+            entry, err = parse_addr6(a[0].split())
+            if err:
+                print(err)
+                return
+
+            def change(cfg):
+                h = holder_rw(cfg, dev)
+                lst = [e for e in h.get('addr6', []) if not (entry.endswith(' link-local') and e.endswith(' link-local'))]
+                if entry not in lst:
+                    lst.append(entry)
+                h['addr6'] = lst
+
+            cli.modify(change)
+
+        def no_ip6_address(a):
+            dev = iface6_device()
+            if dev is None:
+                return
+            entry = None
+            if a:
+                entry, err = parse_addr6(a[0].split())
+                if err:
+                    print(err)
+                    return
+
+            def change(cfg):
+                h = holder_rw(cfg, dev)
+                lst = [] if entry is None else [e for e in h.get('addr6', []) if e != entry]
+                if lst:
+                    h['addr6'] = lst
+                else:
+                    h.pop('addr6', None)
+
+            cli.modify(change)
+
+        def ip6_enable(on):
+            def fn(_a):
+                dev = iface6_device()
+                if dev is None:
+                    return
+
+                def change(cfg):
+                    h = holder_rw(cfg, dev)
+                    if on:
+                        h['ipv6_enable'] = True
+                    else:
+                        h.pop('ipv6_enable', None)
+
+                cli.modify(change)
+
+            return fn
+
+        def ripng_enable(negate):
+            """ipv6 rip NAME enable → router ripng の network <デバイス>（FRR の書き方）"""
+            def fn(a):
+                dev = iface6_device()
+                if dev is None:
+                    return
+                tokens = a[0].split()
+                if len(tokens) != 2 or tokens[1].lower() != 'enable':
+                    print("% Invalid input detected at '^' marker.")
+                    return
+                if not self.any_routing(cli.cfg()):
+                    print('% IP routing not enabled. Use "ip routing" first.')
+                    return
+                cli.modify(lambda cfg: cfg.__setitem__('ripng_name', tokens[0]))
+                self.run_config(cli, ['router ripng'], ('no ' if negate else '') + f'network {dev}')
+
+            return fn
+
+        def iface6_frr(prefix, negate):
+            """ipv6 ospf … / ipv6 nd … をFRRに渡す。RA の止め方（ipv6 nd ra suppress）は、こちらの設定にして、FRR へは渡さない"""
+            def fn(a):
+                dev = iface6_device()
+                if dev is None:
+                    return
+                tokens = a[0].split()
+                if prefix == 'nd' and tokens and (tokens[0].lower() == 'suppress-ra' or tokens[:2] == ['ra', 'suppress']):
+                    def change(cfg):
+                        h = holder_rw(cfg, dev)
+                        if negate:
+                            h.pop('ra_suppress', None)
+                        else:
+                            h['ra_suppress'] = True
+
+                    cli.modify(change)
+                    return
+                if prefix == 'ospf':
+                    command = translate_interface6_command(['ipv6', 'ospf'] + tokens)
+                else:
+                    command = ' '.join(['ipv6', 'nd'] + tokens)
                 self.run_config(cli, [f'interface {dev}'], ('no ' if negate else '') + command)
 
             return fn
@@ -977,6 +1364,96 @@ class L3Plugin:
             else:
                 add_acl_entry(cli.acl_name, cli.acl_kind, tokens)
 
+        # ---- IPv6 の ACL（ipv6 access-list、acl.py の *6。nftables の table ip6 fnl_acl6） ----
+        def enter_acl6(a):
+            if not cli.cfg().get('acls6', {}).get(a[0]):
+                cli.modify(lambda cfg: cfg.setdefault('acls6', {}).setdefault(a[0], {'entries': []}))
+            cli.mode = 'acl6'
+            cli.acl_name = a[0]
+
+        def add_acl6_entry(name, tokens):
+            try:
+                text, seq = acl.entry_text6(tokens[1:] if tokens and tokens[0].isdigit() else tokens)
+            except acl.AclError as e:
+                acl_error(e)
+                return
+            if tokens and tokens[0].isdigit():
+                seq = int(tokens[0])
+            entries = cli.cfg()['acls6'][name]['entries']
+            if seq is None:
+                if any(e['text'] == text for e in entries):
+                    print('% Duplicate sequence number')
+                    return
+                seq = (max((e['seq'] for e in entries), default=0) // acl.SEQ_STEP + 1) * acl.SEQ_STEP
+            elif any(e['seq'] == seq for e in entries):
+                print('% Duplicate sequence number')
+                return
+
+            def change(cfg):
+                cfg['acls6'][name]['entries'] = sorted(cfg['acls6'][name]['entries'] + [{'seq': seq, 'text': text}], key=lambda e: e['seq'])
+
+            cli.modify(change)
+
+        def del_acl6_entry(name, tokens):
+            if len(tokens) == 1 and tokens[0].isdigit():
+                match = lambda e: e['seq'] == int(tokens[0])  # noqa: E731
+            else:
+                try:
+                    text, seq = acl.entry_text6(tokens)
+                except acl.AclError as e:
+                    acl_error(e)
+                    return
+                match = lambda e: (seq is not None and e['seq'] == seq) or (seq is None and e['text'] == text)  # noqa: E731
+
+            def change(cfg):
+                cfg['acls6'][name]['entries'] = [e for e in cfg['acls6'][name]['entries'] if not match(e)]
+
+            cli.modify(change)
+
+        def acl6_line(a):
+            tokens = a[0].split()
+            if config_fallthrough(tokens):
+                return
+            if tokens[0].lower() == 'remark':
+                return
+            if tokens[0].lower() == 'no':
+                del_acl6_entry(cli.acl_name, tokens[1:])
+            else:
+                add_acl6_entry(cli.acl_name, tokens)
+
+        def delete_acl6(a):
+            def change(cfg):
+                cfg.get('acls6', {}).pop(a[0], None)
+                if not cfg.get('acls6'):
+                    cfg.pop('acls6', None)
+
+            cli.modify(change)
+
+        def set_traffic_filter(a):
+            if a[1].lower() not in ('in', 'out'):
+                print("% Invalid input detected at '^' marker.")
+                return
+
+            def change(cfg):
+                holder = helper_holder(cfg)
+                if holder is not None:
+                    holder['acl6_' + a[1].lower()] = a[0]
+
+            cli.modify(change)
+
+        def unset_traffic_filter(a):
+            direction = a[-1].lower()
+            if direction not in ('in', 'out'):
+                print("% Invalid input detected at '^' marker.")
+                return
+
+            def change(cfg):
+                holder = helper_holder(cfg)
+                if holder is not None and (len(a) == 1 or holder.get('acl6_' + direction) == a[0]):
+                    holder.pop('acl6_' + direction, None)
+
+            cli.modify(change)
+
         def numbered_acl(a):
             kind = acl.acl_kind_of_number(a[0])
             if kind is None:
@@ -1120,13 +1597,20 @@ class L3Plugin:
         def show_access_lists(a):
             print(self.show_acls(cli.cfg(), a[0] if a else None))
 
-        acl_shows = [(['show', 'access-lists'], show_access_lists, 'List access lists'),
+        def show_ipv6_access_lists(a):
+            print(self.show_acls6(cli.cfg(), a[0] if a else None))
+
+        acl_shows = [(['show', 'ipv6', 'access-list'], show_ipv6_access_lists, 'List IPv6 access lists'),
+                     (['show', 'ipv6', 'access-list', '<word>'], show_ipv6_access_lists, 'List IPv6 access lists'),
+                     (['show', 'access-lists'], show_access_lists, 'List access lists'),
                      (['show', 'access-lists', '<word>'], show_access_lists, 'List access lists'),
                      (['show', 'ip', 'access-lists'], show_access_lists, 'List IP access lists'),
                      (['show', 'ip', 'access-lists', '<word>'], show_access_lists, 'List IP access lists')]
         acl_entries = [
             (['ip', 'access-list', 'standard', '<word>'], enter_acl('standard'), 'Standard Access List'),
             (['ip', 'access-list', 'extended', '<word>'], enter_acl('extended'), 'Extended Access List'),
+            (['ipv6', 'access-list', '<word>'], enter_acl6, 'Configure an IPv6 access list'),
+            (['no', 'ipv6', 'access-list', '<word>'], delete_acl6, 'Delete an IPv6 access list'),
             (['no', 'ip', 'access-list', '<word>', '<word>'], lambda a: delete_acl(a[1]), 'Delete an access list'),
             (['access-list', '<word>', '<line>'], numbered_acl, 'Add an access list entry'),
             (['no', 'access-list', '<word>'], lambda a: delete_acl(a[0]), 'Delete an access list'),
@@ -1235,6 +1719,175 @@ class L3Plugin:
             except OSError:
                 pass
 
+        # ---- DHCPv6（ipv6 dhcp pool、dhcp.py の *6。dnsmasq） ----
+        def prune_dhcp6(cfg):
+            d = cfg.get('dhcp6')
+            if d is not None and not d.get('pools'):
+                d.pop('pools', None)
+            if d is not None and not d:
+                cfg.pop('dhcp6')
+
+        def dhcp6_pool(a):
+            if not re.fullmatch(r'[\w.-]{1,32}', a[0]):
+                print("% Invalid input detected at '^' marker.")
+                return
+            cli.modify(lambda cfg: cfg.setdefault('dhcp6', {}).setdefault('pools', {}).setdefault(a[0], {}))
+            cli.mode = 'dhcp6'
+            cli.dhcp_pool = a[0]
+
+        def dhcp6_pool_del(a):
+            def change(cfg):
+                cfg.get('dhcp6', {}).get('pools', {}).pop(a[0], None)
+                prune_dhcp6(cfg)
+
+            cli.modify(change)
+
+        def dhcp6_line_of(word):
+            return lambda a: dhcp6_line([f'{word} {a[0]}'])
+
+        def dhcp6_line(a):
+            tokens = a[0].split()
+            if config_fallthrough(tokens):
+                return
+            negate = tokens[0].lower() == 'no'
+            words = tokens[1:] if negate else tokens
+            word = next((w for w in dhcp.POOL6_COMMANDS if words and w.startswith(words[0].lower()) and len(words[0]) >= 2), None)
+            if word is None:
+                print("% Invalid input detected at '^' marker.")
+                return
+            name = cli.dhcp_pool
+            locals_ = set(cli.cfg().get('dhcp6', {}).get('local_pools', {}))
+            try:
+                dhcp.apply_pool6_command({}, word, words[1:], negate, locals_)
+            except dhcp.DhcpError as e:
+                dhcp_error(e)
+                return
+            cli.modify(lambda cfg: dhcp.apply_pool6_command(cfg['dhcp6']['pools'][name], word, words[1:], negate, locals_))
+
+        def dhcp6_server(a):
+            name = a[0]
+
+            def change(cfg):
+                holder = helper_holder(cfg)
+                if holder is not None:
+                    holder['dhcp6_server'] = name
+
+            cli.modify(change)
+
+        def dhcp6_server_del(_a):
+            def change(cfg):
+                holder = helper_holder(cfg)
+                if holder is not None:
+                    holder.pop('dhcp6_server', None)
+
+            cli.modify(change)
+
+        def leases6_text():
+            try:
+                with open(KEA6_LEASES) as f:
+                    return f.read()
+            except OSError:
+                return ''
+
+        def show_dhcp6_binding(_a):
+            print(dhcp.show_binding6(leases6_text()))
+
+        def show_dhcp6_pool(a):
+            print(dhcp.show_pool6(cli.cfg().get('dhcp6', {}), self.dhcp6_bindings(cli.cfg()), leases6_text(), a[0] if a else None))
+
+        def show_local_pool(a):
+            print(dhcp.show_local_pool(cli.cfg().get('dhcp6', {}), leases6_text(), a[0] if a else None))
+
+        def local_pool(a):
+            if not re.fullmatch(r'[\w.-]{1,32}', a[0]):
+                print("% Invalid input detected at '^' marker.")
+                return
+            try:
+                pool = dhcp.parse_local_pool(a[1].split())
+            except dhcp.DhcpError as e:
+                dhcp_error(e)
+                return
+            cli.modify(lambda cfg: cfg.setdefault('dhcp6', {}).setdefault('local_pools', {}).__setitem__(a[0], pool))
+
+        def local_pool_del(a):
+            def change(cfg):
+                d = cfg.get('dhcp6', {})
+                d.get('local_pools', {}).pop(a[0], None)
+                if not d.get('local_pools'):
+                    d.pop('local_pools', None)
+                for p in d.get('pools', {}).values():
+                    if p.get('pd_pool') == a[0]:
+                        p.pop('pd_pool')
+                if not d:
+                    cfg.pop('dhcp6', None)
+
+            cli.modify(change)
+
+        def dhcp6_relay(negate):
+            def fn(a):
+                tokens = a[0].split() if a else []
+                if not tokens or tokens[0].lower() != 'destination' or len(tokens) < 2:
+                    print("% Invalid input detected at '^' marker." if tokens else '% Incomplete command.')
+                    return
+                dest = tokens[1]
+                try:
+                    ipaddress.IPv6Address(dest)
+                except ValueError:
+                    print("% Invalid input detected at '^' marker.")
+                    return
+                dev = None
+                if len(tokens) > 2:
+                    dev = ''.join(join_vlan_names(tokens[2:])).lower()
+                entry = f'{ipaddress.IPv6Address(dest).compressed}' + (f'%{dev}' if dev else '')
+                if ipaddress.IPv6Address(dest).is_link_local and not dev or ipaddress.IPv6Address(dest).is_multicast and not dev:
+                    print('% A link-local or multicast destination needs an outgoing interface')
+                    return
+
+                def change(cfg):
+                    holder = helper_holder(cfg)
+                    if holder is None:
+                        return
+                    lst = [x for x in holder.get('dhcp6_relay', []) if x != entry]
+                    if not negate:
+                        lst.append(entry)
+                    if lst:
+                        holder['dhcp6_relay'] = lst
+                    else:
+                        holder.pop('dhcp6_relay', None)
+
+                cli.modify(change)
+
+            return fn
+
+        dhcp6_shows = [(['show', 'ipv6', 'local', 'pool'], show_local_pool, 'IPv6 local pools'),
+                       (['show', 'ipv6', 'local', 'pool', '<word>'], show_local_pool, 'One IPv6 local pool'),
+                       (['show', 'ipv6', 'dhcp', 'binding'], show_dhcp6_binding, 'DHCPv6 bindings'),
+                       (['show', 'ipv6', 'dhcp', 'pool'], show_dhcp6_pool, 'DHCPv6 pools'),
+                       (['show', 'ipv6', 'dhcp', 'pool', '<word>'], show_dhcp6_pool, 'One DHCPv6 pool')]
+        dhcp6_entries = [
+            (['ipv6', 'dhcp', 'pool', '<word>'], dhcp6_pool, 'Configure DHCPv6 configuration information pool'),
+            (['no', 'ipv6', 'dhcp', 'pool', '<word>'], dhcp6_pool_del, 'Delete a DHCPv6 pool'),
+            (['ipv6', 'local', 'pool', '<word>', '<line>'], local_pool, 'IPv6 local prefix pool (for prefix delegation)'),
+            (['no', 'ipv6', 'local', 'pool', '<word>'], local_pool_del, 'Delete an IPv6 local pool'),
+        ]
+        dhcp6_iface_entries = [
+            (['ipv6', 'dhcp', 'server', '<word>'], dhcp6_server, 'Enable DHCPv6 server on this interface'),
+            (['ipv6', 'dhcp', 'server', '<word>', '<line>'], dhcp6_server, 'Enable DHCPv6 server on this interface'),
+            (['no', 'ipv6', 'dhcp', 'server'], dhcp6_server_del, 'Disable the DHCPv6 server'),
+            (['no', 'ipv6', 'dhcp', 'server', '<line>'], dhcp6_server_del, 'Disable the DHCPv6 server'),
+            (['ipv6', 'dhcp', 'relay', '<line>'], dhcp6_relay(False), 'Relay DHCPv6 requests to a server (destination X:X::X [interface])'),
+            (['no', 'ipv6', 'dhcp', 'relay', '<line>'], dhcp6_relay(True), 'Remove a DHCPv6 relay destination'),
+        ]
+        dhcp6_mode_entries = [
+            (['end'], cli.do_end, 'Exit from configure mode'),
+            (['exit'], cli.do_exit, 'Exit from DHCPv6 pool configuration mode'),
+            (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
+            (['address', '<line>'], dhcp6_line_of('address'), dhcp.POOL6_COMMANDS['address'][0]),
+            (['prefix-delegation', '<line>'], dhcp6_line_of('prefix-delegation'), dhcp.POOL6_COMMANDS['prefix-delegation'][0]),
+            (['dns-server', '<line>'], dhcp6_line_of('dns-server'), dhcp.POOL6_COMMANDS['dns-server'][0]),
+            (['domain-name', '<line>'], dhcp6_line_of('domain-name'), dhcp.POOL6_COMMANDS['domain-name'][0]),
+            (['<line>'], dhcp6_line, 'DHCPv6 pool command'),
+        ]
         dhcp_shows = [(['show', 'ip', 'dhcp', 'binding'], show_dhcp_binding, 'DHCP address bindings'),
                       (['show', 'ip', 'dhcp', 'pool'], show_dhcp_pool, 'DHCP pools'),
                       (['show', 'ip', 'dhcp', 'pool', '<word>'], show_dhcp_pool, 'One DHCP pool')]
@@ -1242,6 +1895,7 @@ class L3Plugin:
         dhcp_entries = [
             (['ip', 'dhcp', 'excluded-address', '<line>'], dhcp_excluded, 'Prevent DHCP from assigning certain addresses'),
             (['no', 'ip', 'dhcp', 'excluded-address', '<line>'], dhcp_excluded_del, 'Prevent DHCP from assigning certain addresses'),
+            *dhcp6_entries,
             (['ip', 'dhcp', 'pool', '<word>'], dhcp_pool, 'Configure DHCP address pools'),
             (['no', 'ip', 'dhcp', 'pool', '<word>'], dhcp_pool_del, 'Delete a DHCP pool'),
         ]
@@ -1488,7 +2142,7 @@ class L3Plugin:
         def show_ipsec_sa(_a):
             cfg = cli.cfg()
             applied = ipsec_applied(cfg)
-            tunnels = ipsec.tunnel_specs(self.tunnel_view(cfg), self.addr_of)
+            tunnels = ipsec.tunnel_specs(self.tunnel_view(cfg), self.addr_of, self.addr6_of)
             entries = ipsec.active_entries(cfg.get('ipsec', {}), applied, cfg.get('acls', {})) + ipsec.tunnel_entries(cfg.get('ipsec', {}), tunnels)
             print(ipsec.show_ipsec_sa(cfg.get('ipsec', {}), ipsec.parse_sas(self.swanctl_sas()), applied, entries))
 
@@ -1562,6 +2216,13 @@ class L3Plugin:
             (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
             (['ip', 'address', '<ip>', '<mask>'], tunnel_address, 'Set the IP address of the tunnel'),
             (['no', 'ip', 'address'], tunnel_no_address, 'Remove the IP address'),
+            (['ipv6', 'address', '<line>'], ip6_address, 'Configure IPv6 address on interface'),
+            (['no', 'ipv6', 'address'], no_ip6_address, 'Remove the IPv6 addresses'),
+            (['no', 'ipv6', 'address', '<line>'], no_ip6_address, 'Remove an IPv6 address'),
+            (['ipv6', 'enable'], ip6_enable(True), 'Enable IPv6 on interface (link-local)'),
+            (['no', 'ipv6', 'enable'], ip6_enable(False), 'Disable IPv6 on interface'),
+            (['ipv6', 'ospf', '<line>'], iface6_frr('ospf', False), 'OSPFv3 interface commands'),
+            (['no', 'ipv6', 'ospf', '<line>'], iface6_frr('ospf', True), 'OSPFv3 interface commands'),
             (['tunnel', '<line>'], tunnel_cmd(False), 'protocol-over-protocol tunneling (source, destination, mode, protection)'),
             (['no', 'tunnel', '<line>'], tunnel_cmd(True), 'Remove a tunnel setting'),
             (['ip', 'ospf', '<line>'], iface_ospf(False), 'OSPF interface commands'),
@@ -1572,6 +2233,17 @@ class L3Plugin:
         iface_entries = [
             (['ip', 'ospf', '<line>'], iface_ospf(False), 'OSPF interface commands'),
             (['no', 'ip', 'ospf', '<line>'], iface_ospf(True), 'OSPF interface commands'),
+            (['ipv6', 'address', '<line>'], ip6_address, 'Configure IPv6 address on interface'),
+            (['no', 'ipv6', 'address'], no_ip6_address, 'Remove the IPv6 addresses'),
+            (['no', 'ipv6', 'address', '<line>'], no_ip6_address, 'Remove an IPv6 address'),
+            (['ipv6', 'enable'], ip6_enable(True), 'Enable IPv6 on interface (link-local)'),
+            (['no', 'ipv6', 'enable'], ip6_enable(False), 'Disable IPv6 on interface'),
+            (['ipv6', 'ospf', '<line>'], iface6_frr('ospf', False), 'OSPFv3 interface commands'),
+            (['no', 'ipv6', 'ospf', '<line>'], iface6_frr('ospf', True), 'OSPFv3 interface commands'),
+            (['ipv6', 'rip', '<line>'], ripng_enable(False), 'Configure RIP routing protocol'),
+            (['no', 'ipv6', 'rip', '<line>'], ripng_enable(True), 'Configure RIP routing protocol'),
+            (['ipv6', 'nd', '<line>'], iface6_frr('nd', False), 'IPv6 interface Neighbor Discovery subcommands'),
+            (['no', 'ipv6', 'nd', '<line>'], iface6_frr('nd', True), 'IPv6 interface Neighbor Discovery subcommands'),
             (['vrrp', '<line>'], iface_vrrp(False), 'VRRP Interface configuration commands'),
             (['no', 'vrrp', '<line>'], iface_vrrp(True), 'VRRP Interface configuration commands'),
             (['ip', 'helper-address', '<ip>'], helper_add, 'Specify a destination address for UDP broadcasts (DHCP relay)'),
@@ -1581,6 +2253,10 @@ class L3Plugin:
             (['ip', 'nat', 'outside'], set_nat_role('outside'), 'Outside interface for address translation'),
             (['no', 'ip', 'nat', 'inside'], set_nat_role(None), 'Remove the NAT role'),
             (['no', 'ip', 'nat', 'outside'], set_nat_role(None), 'Remove the NAT role'),
+            *dhcp6_iface_entries,
+            (['ipv6', 'traffic-filter', '<word>', '<word>'], set_traffic_filter, 'Filter IPv6 traffic (in|out)'),
+            (['no', 'ipv6', 'traffic-filter', '<word>'], unset_traffic_filter, 'Remove the IPv6 traffic filter (in|out)'),
+            (['no', 'ipv6', 'traffic-filter', '<word>', '<word>'], unset_traffic_filter, 'Remove the IPv6 traffic filter'),
             (['ip', 'access-group', '<word>', '<word>'], set_access_group, 'Specify access control for packets (in|out)'),
             (['no', 'ip', 'access-group', '<word>'], unset_access_group, 'Remove the access group (in|out)'),
             (['no', 'ip', 'access-group', '<word>', '<word>'], unset_access_group, 'Remove the access group'),
@@ -1589,6 +2265,12 @@ class L3Plugin:
                           (['router', 'ospf', '<word>'], enter_router('ospf'), 'Open Shortest Path First (OSPF)'),
                           (['no', 'router', 'ospf'], leave_router('ospf'), 'Remove OSPF'),
                           (['no', 'router', 'ospf', '<word>'], leave_router('ospf'), 'Remove OSPF'),
+                          (['ipv6', 'router', 'ospf'], enter_router('ospf6'), 'Open Shortest Path First (OSPFv3)'),
+                          (['ipv6', 'router', 'ospf', '<word>'], enter_router('ospf6'), 'Open Shortest Path First (OSPFv3)'),
+                          (['no', 'ipv6', 'router', 'ospf'], leave_router('ospf6'), 'Remove OSPFv3'),
+                          (['no', 'ipv6', 'router', 'ospf', '<word>'], leave_router('ospf6'), 'Remove OSPFv3'),
+                          (['ipv6', 'router', 'rip', '<word>'], enter_router('ripng', name=True), 'IPv6 Routing Information Protocol (RIPng)'),
+                          (['no', 'ipv6', 'router', 'rip', '<word>'], leave_router('ripng'), 'Remove RIPng'),
                           (['router', 'bgp', '<word>'], enter_router('bgp'), 'Border Gateway Protocol (BGP)'),
                           (['no', 'router', 'bgp', '<word>'], leave_router('bgp'), 'Remove BGP'),
                           (['router', 'rip'], enter_router('rip'), 'Routing Information Protocol (RIP)'),
@@ -1605,10 +2287,16 @@ class L3Plugin:
             (['no', 'ip', 'community-list', '<line>'], frr_global('ip community-list', True), 'Add a community list entry'),
         ]
         return {
-            'exec': [show_route] + shows + acl_shows + nat_shows + nat_clear + dhcp_shows + dhcp_clear + ipsec_shows + ipsec_clear + pki_shows + pki_cmds,
-            'user': [show_route] + shows + acl_shows + nat_shows + dhcp_shows,
+            'exec': [show_route] + shows + acl_shows + nat_shows + nat_clear + dhcp_shows + dhcp6_shows + dhcp_clear + ipsec_shows + ipsec_clear + pki_shows + pki_cmds,
+            'user': [show_route] + shows + acl_shows + nat_shows + dhcp_shows + dhcp6_shows,
             'acl-std': acl_mode_entries,
             'acl-ext': acl_mode_entries,
+            'acl6': [
+                (['end'], cli.do_end, 'Exit from configure mode'),
+                (['exit'], cli.do_exit, 'Exit from the current mode'),
+                (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
+                (['<line>'], acl6_line, 'IPv6 access list entry'),
+            ],
             'route-map': [
                 (['end'], cli.do_end, 'Exit from configure mode'),
                 (['exit'], cli.do_exit, 'Exit from the current mode'),
@@ -1624,6 +2312,7 @@ class L3Plugin:
             ],
             'svi': iface_entries + crypto_if_entries,
             'dhcp': dhcp_mode_entries,
+            'dhcp6': dhcp6_mode_entries,
             'isakmp': own_mode(isakmp_line, 'Exit from ISAKMP policy configuration mode'),
             'transform': own_mode(transform_line, 'Exit from crypto transform configuration mode'),
             'cmap': own_mode(cmap_line, 'Exit from crypto map configuration mode'),
@@ -1634,6 +2323,10 @@ class L3Plugin:
                 (['track', '<word>', 'interface', '<line>'], set_track(['interface']), 'Track an interface (line-protocol)'),
                 (['track', '<word>', 'ip', 'route', '<line>'], set_track(['ip', 'route']), 'Track a route (reachability)'),
                 (['no', 'track', '<word>'], del_track, 'Remove a tracked object'),
+                (['ipv6', 'unicast-routing'], set_routing6(True), 'Enable unicast routing'),
+                (['no', 'ipv6', 'unicast-routing'], set_routing6(False), 'Disable unicast routing'),
+                (['ipv6', 'route', '<line>'], add_route6, 'Configure static IPv6 routes'),
+                (['no', 'ipv6', 'route', '<line>'], del_route6, 'Remove static IPv6 routes'),
                 (['ip', 'routing'], set_routing(True), 'Enable IP routing'),
                 (['no', 'ip', 'routing'], set_routing(False), 'Disable IP routing'),
                 (['ip', 'route', '<ip>', '<mask>', '<ip>'], add_route, 'Establish static routes'),
@@ -1681,12 +2374,122 @@ class L3Plugin:
         out = self.sw.sh('vtysh', '-c', 'show ip route', timeout=5)
         if out.returncode != 0:
             return '% Routing is starting. Try again in a few seconds.'
-        return out.stdout.rstrip()
+        return routeview.hide_mgmt_routes(out.stdout).rstrip()
+
+    def show_ipv6_interface_brief(self, cfg):
+        """Cisco の show ipv6 interface brief：インターフェースごとに [状態]、続けてアドレス（リンクローカル、グローバル）"""
+        sw = self.sw
+        devs = {}
+        for vid in sw.svi_ids(cfg):
+            devs[f'vlan{vid}'] = f'Vlan{vid}'
+        for name in sorted(self.routed_ports(cfg)):
+            devs[name] = name
+        out = []
+        for dev, label in devs.items():
+            flags, addrs = [], []
+            try:
+                for e in json.loads(sw.sh('ip', '-j', '-6', 'addr', 'show', 'dev', dev).stdout or '[]'):
+                    flags = e.get('flags', [])
+                    for a in e.get('addr_info', []):
+                        addrs.append((a['scope'], a['local'], bool(a.get('tentative'))))
+            except (ValueError, KeyError, IndexError):
+                pass
+            if 'UP' in flags:
+                state = '[up/up]' if 'LOWER_UP' in flags else '[up/down]'
+            else:
+                state = '[administratively down/down]'
+            out.append(f'{label:<23}{state}')
+            for scope, addr, tentative in sorted(addrs, key=lambda t: (t[0] != 'link', t[1])):
+                out.append(f'    {ipaddress.IPv6Address(addr).compressed.upper()}' + (' [TEN]' if tentative else ''))
+        return '\n'.join(out)
+
+    def show_ipv6_interface(self, cfg, name):
+        """Cisco の show ipv6 interface [名前]（カーネルと設定から）"""
+        sw = self.sw
+        devs = {f'vlan{vid}': f'Vlan{vid}' for vid in sw.svi_ids(cfg)}
+        devs.update({n: n for n in sorted(self.routed_ports(cfg))})
+        devs.update({f'tunnel{n}': f'Tunnel{n}' for n in cfg.get('tunnels', {})})
+        if name is not None:
+            want = ''.join(join_vlan_names(name.split())).lower()
+            want = re.sub(r'^tunnel\s*', 'tunnel', want)
+            found = [d for d in devs if d.lower() == want]
+            if not found:
+                return "% Invalid input detected at '^' marker."
+            devs = {found[0]: devs[found[0]]}
+        out = []
+        for dev, label in devs.items():
+            flags, addrs = [], []
+            mtu = ''
+            try:
+                for e in json.loads(sw.sh('ip', '-j', '-6', 'addr', 'show', 'dev', dev).stdout or '[]'):
+                    flags, mtu = e.get('flags', []), e.get('mtu', '')
+                    for a in e.get('addr_info', []):
+                        addrs.append((a['scope'], a['local'], a['prefixlen'], bool(a.get('tentative'))))
+            except (ValueError, KeyError, IndexError):
+                pass
+            up = 'UP' in flags
+            line = 'up' if up and 'LOWER_UP' in flags else 'down'
+            out.append(f'{label} is {"up" if up else "administratively down"}, line protocol is {line}')
+            ll = [a for a in addrs if a[0] == 'link']
+            if not addrs:
+                out.append('  IPv6 is disabled, link-local address unassigned' if not self.holder_of(cfg, dev).get('ipv6_enable') else '  IPv6 is enabled, link-local address is not yet assigned')
+                continue
+            out.append('  IPv6 is enabled, link-local address is ' + (ipaddress.IPv6Address(ll[0][1]).compressed.upper() if ll else 'unassigned') + (' [TEN]' if ll and ll[0][3] else ''))
+            out.append('  No Virtual link-local address(es):')
+            glob = [a for a in addrs if a[0] == 'global']
+            out.append('  Global unicast address(es):' if glob else '  No global unicast address is configured')
+            for _, addr, plen, ten in glob:
+                net = ipaddress.IPv6Network(f'{addr}/{plen}', strict=False)
+                out.append(f'    {ipaddress.IPv6Address(addr).compressed.upper()}, subnet is {str(net).upper()}' + (' [TEN]' if ten else ''))
+            groups = []
+            try:
+                text = sw.sh('ip', '-6', 'maddr', 'show', 'dev', dev).stdout
+                groups = [m.group(1).upper() for m in re.finditer(r'inet6 (ff\S+)', text)]
+            except Exception:
+                pass
+            out.append('  Joined group address(es):')
+            out += [f'    {g}' for g in sorted(set(ipaddress.IPv6Address(x).compressed.upper() for x in groups))]
+            out.append(f'  MTU is {mtu} bytes')
+            out.append('  ICMP error messages limited to one every 100 milliseconds')
+            out.append('  ICMP redirects are enabled')
+            out.append('  ICMP unreachables are enabled')
+            out.append('  ND DAD is enabled, number of DAD attempts: 1')
+            out.append('  ND reachable time is 30000 milliseconds')
+            sends = self.routing6(cfg) and not dev.startswith('tunnel') and not self.holder_of(cfg, dev).get('ra_suppress') and bool(glob)
+            if sends:
+                out.append('  ND router advertisements are sent every 200 seconds')
+                out.append('  ND router advertisements live for 1800 seconds')
+                out.append('  Hosts use stateless autoconfig for addresses.')
+            else:
+                out.append('  ND router advertisements are not sent')
+        return '\n'.join(out)
+
+    def show_ipv6_neighbors(self, cfg):
+        """Cisco の show ipv6 neighbors（ip -6 neigh の写し）"""
+        states = {'REACHABLE': 'REACH', 'STALE': 'STALE', 'DELAY': 'DELAY', 'PROBE': 'PROBE', 'INCOMPLETE': 'INCMP', 'FAILED': 'INCMP', 'PERMANENT': 'REACH'}
+        rows = []
+        try:
+            entries = json.loads(self.sw.sh('ip', '-j', '-6', 'neigh', 'show').stdout or '[]')
+        except ValueError:
+            entries = []
+        for e in entries:
+            dev = e.get('dev', '')
+            if dev == 'eth0' or not e.get('lladdr'):
+                continue
+            m = re.fullmatch(r'vlan(\d+)', dev)
+            label = f'Vl{m.group(1)}' if m else dev
+            mac = e['lladdr'].replace(':', '')
+            mac = f'{mac[0:4]}.{mac[4:8]}.{mac[8:12]}'
+            rows.append((e['dst'], mac, states.get((e.get('state') or ['STALE'])[0], 'STALE'), label))
+        out = [f'{"IPv6 Address":<40}{"Age":>4} {"Link-layer Addr":<15} {"State":<6}Interface']
+        for dst, mac, state, label in sorted(rows):
+            out.append(f'{ipaddress.IPv6Address(dst).compressed.upper():<40}{"-":>4} {mac:<15} {state:<6}{label}')
+        return '\n'.join(out)
 
     # ---- FRRへの受け渡し（OSPF・BGP・RIP） ----
     def frr_ready(self, cli):
         """FRRにコマンドを渡せる状態か。渡せなければ理由を出す"""
-        if not self.routing(cli.cfg()):
+        if not self.any_routing(cli.cfg()):
             print('% IP routing not enabled. Use "ip routing" first.')
             return False
         # ip routing の直後は、エージェントがFRRを起動し終えるまで数秒かかる。打ってすぐ失敗しないよう、最大10秒待つ
@@ -1706,6 +2509,8 @@ class L3Plugin:
             return
         out = self.sw.sh('vtysh', '-c', command, timeout=10)
         text = (out.stdout + out.stderr).rstrip()
+        if routeview.is_route_command(command):
+            text = routeview.hide_mgmt_routes(text).rstrip()   # 管理用の eth0 の経路は見せない
         if text:
             print(text)
 
@@ -1719,6 +2524,12 @@ class L3Plugin:
         args += ['-c', command]
         out = self.sw.sh(*args, timeout=10)
         text = (out.stdout + out.stderr).strip()
+        for _ in range(8):   # エージェント（RA・静的経路の反映）が同時に設定を書いていると、vtysh が「could not lock」で断る。少し待って、やり直す
+            if 'could not lock' not in text:
+                break
+            time.sleep(0.5)
+            out = self.sw.sh(*args, timeout=10)
+            text = (out.stdout + out.stderr).strip()
         if text:
             print(text)
         self.store_frr(cli)
@@ -1747,15 +2558,106 @@ class L3Plugin:
         routing = self.routing(cfg)
         routed = self.routed_ports(cfg)
         self.sync_routed_ports(cfg, routed)
-        self.sync_forwarding(routing, routed)
-        self.sync_frr(cfg, routing)
+        self.sync_addr6(cfg, routed)
+        self.sync_forwarding(routing, routed, self.routing6(cfg))
+        self.sync_frr(cfg, self.any_routing(cfg))
         self.sync_vrrp(cfg, routing)
         self.sync_vrrp_track(cfg, routing)
         self.sync_dhcp_helper(cfg)
         self.sync_acl(cfg)
+        self.sync_acl6(cfg)
         self.sync_nat(cfg)
         self.sync_dhcp_server(cfg)
+        self.sync_dhcp6_server(cfg)
+        self.sync_dhcp6_relay(cfg)
         self.sync_ipsec(cfg)
+
+    @staticmethod
+    def ripng_devices(cfg):
+        """RIPng を有効にしたインターフェース（FRR の router ripng の network <デバイス>）"""
+        out = set()
+        for stanza in split_stanzas(cfg.get('frr', [])):
+            if stanza[0] == 'router ripng':
+                out |= {x.split(None, 1)[1].strip() for x in stanza[1:] if x.strip().startswith('network ')}
+        return out
+
+    def l3_devices(self, cfg, routed):
+        """IPv6 のアドレスを持てるデバイス：{デバイス名: その設定の辞書}"""
+        out = {f'vlan{vid}': cfg.get('svi', {}).get(str(vid), {}) for vid in self.sw.svi_ids(cfg)}
+        for name in routed:
+            out[name] = cfg['interfaces'][name]
+        for n, t in cfg.get('tunnels', {}).items():
+            out[f'tunnel{n}'] = t
+        return out
+
+    def sync_addr6(self, cfg, routed):
+        """SVI・ルーテッドポートの IPv6 アドレスを、設定にそろえる。自動のリンクローカル（MAC から作ったもの）は残す。
+        IPv4 のアドレスは、swcli と sync_routed_ports が持つ（`-4` で触る）"""
+        sw = self.sw
+        for dev, holder in self.l3_devices(cfg, routed).items():
+            if not os.path.exists(f'/sys/class/net/{dev}'):
+                continue
+            try:
+                with open(f'/sys/class/net/{dev}/address') as f:
+                    mac = f.read().strip()
+            except OSError:
+                continue
+            want = set()
+            for entry in holder.get('addr6', []):
+                addr = resolve_addr6(entry, mac)
+                if addr:
+                    want.add(addr)
+            have = set()
+            try:
+                for e in json.loads(sw.sh('ip', '-j', '-6', 'addr', 'show', 'dev', dev).stdout or '[]'):
+                    for a in e.get('addr_info', []):
+                        if a.get('dynamic'):
+                            continue   # RA（SLAAC）で付いたもの
+                        have.add(f'{a["local"]}/{a["prefixlen"]}')
+            except (ValueError, KeyError, IndexError):
+                continue
+            mine = self.ll_added.setdefault(dev, set())
+            for addr in sorted(have - want):
+                # 自動のリンクローカルは消さない（ブリッジの MAC が変わっても、カーネルは作り直さない。無いと RA も ND も出せない）。
+                # リンクローカルは、こちらが付けたものだけを消す
+                if ipaddress.IPv6Address(addr.split('/')[0]) in LINK_LOCAL_NET and addr not in mine:
+                    continue
+                sw.sh('ip', '-6', 'addr', 'del', addr, 'dev', dev)
+                mine.discard(addr)
+            for addr in sorted(want - have):
+                sw.sh('ip', '-6', 'addr', 'add', addr, 'dev', dev)
+                if ipaddress.IPv6Address(addr.split('/')[0]) in LINK_LOCAL_NET:
+                    mine.add(addr)
+        # SVI・ルーテッドポートでなくなったデバイスの、設定したアドレスは、デバイスごと消えるので扱わない
+
+    def sync_ra(self, cfg, running):
+        """Cisco と同じく、ipv6 unicast-routing の間、グローバルアドレスのあるインターフェースは RA（ルーター広告）を出す。
+        FRR の既定は出さない（suppress-ra）ので、`no ipv6 nd suppress-ra` を付ける。ipv6 nd ra suppress は、付けない"""
+        want = set()
+        if self.routing6(cfg):
+            for dev, holder in self.l3_devices(cfg, self.routed_ports(cfg)).items():
+                if holder.get('ra_suppress') or dev.startswith('tunnel'):
+                    continue
+                if any(not e.endswith(' link-local') for e in holder.get('addr6', [])):
+                    want.add(dev)
+        have = set()
+        cur = None
+        for line in running.splitlines():
+            if not line.startswith(' '):
+                m = re.fullmatch(r'interface (\S+)', line.strip())
+                cur = m.group(1) if m else None
+            elif cur and line.strip() == 'no ipv6 nd suppress-ra':
+                have.add(cur)
+        if have == want:
+            return
+        cmds = ['-c', 'configure terminal']
+        for dev in sorted(have - want):
+            cmds += ['-c', f'interface {dev}', '-c', 'ipv6 nd suppress-ra']
+        for dev in sorted(want - have):
+            cmds += ['-c', f'interface {dev}', '-c', 'no ipv6 nd suppress-ra']
+        result = self.sw.sh('vtysh', *cmds, timeout=10)
+        if result.returncode != 0:
+            print(f'l3: RAの設定を入れられません: {(result.stderr or result.stdout).strip()}', flush=True)
 
     def sync_routed_ports(self, cfg, routed):
         sw = self.sw
@@ -1917,6 +2819,34 @@ class L3Plugin:
         out = self.sw.sh('conntrack', '-L', '-o', 'extended', timeout=5)
         return out.stdout if out.returncode == 0 else ''
 
+    def acl6_applications(self, cfg):
+        apps = []
+        for vid, v in cfg.get('svi', {}).items():
+            for direction in ('in', 'out'):
+                if v.get('acl6_' + direction):
+                    apps.append((f'vlan{vid}', direction, v['acl6_' + direction]))
+        for name in self.routed_ports(cfg):
+            for direction in ('in', 'out'):
+                if cfg['interfaces'][name].get('acl6_' + direction):
+                    apps.append((name, direction, cfg['interfaces'][name]['acl6_' + direction]))
+        return apps
+
+    def sync_acl6(self, cfg):
+        """IPv6 の ACL を、nftables の表（ip6 fnl_acl6）にする。IPv4 の ACL（sync_acl）と同じ作り"""
+        try:
+            script = acl.compile_nft6(cfg.get('acls6', {}), self.acl6_applications(cfg))
+        except acl.AclError as e:
+            print(f'l3: IPv6 の ACL を変換できません: {e}', flush=True)
+            return
+        if script == self.acl6_state:
+            return
+        self.sw.sh('nft', 'delete', 'table', 'ip6', 'fnl_acl6')
+        if script:
+            result = self._nft(script)
+            if result is not None and result.returncode != 0:
+                print(f'l3: nftables(IPv6 の ACL): {result.stderr.strip()}', flush=True)
+        self.acl6_state = script
+
     def acl_applications(self, cfg):
         apps = []
         for vid, v in cfg.get('svi', {}).items():
@@ -1928,6 +2858,82 @@ class L3Plugin:
                 if cfg['interfaces'][name].get('acl_' + direction):
                     apps.append((name, direction, cfg['interfaces'][name]['acl_' + direction]))
         return apps
+
+    def dhcp6_bindings(self, cfg):
+        """ipv6 dhcp server を付けたインターフェース [(デバイス, プール名)]"""
+        out = []
+        for dev, holder in self.l3_devices(cfg, self.routed_ports(cfg)).items():
+            if holder.get('dhcp6_server') and not dev.startswith('tunnel'):
+                out.append((dev, holder['dhcp6_server']))
+        return out
+
+    def dhcp6_iface_prefixes(self, cfg):
+        """ステートレスのプールのサブネットにする、インターフェースのプレフィックス {デバイス: 'X::/長さ'}（設定したグローバルアドレスから）"""
+        out = {}
+        for dev, holder in self.l3_devices(cfg, self.routed_ports(cfg)).items():
+            for e in holder.get('addr6', []):
+                if e.endswith(' link-local'):
+                    continue
+                try:
+                    out[dev] = str(ipaddress.IPv6Network(e.split()[0], strict=False))
+                except ValueError:
+                    continue
+                break
+        return out
+
+    def dhcp6_global_addrs(self, cfg):
+        """ipv6 dhcp server を付けたインターフェースの、いま付いているグローバルな IPv6 アドレス {デバイス: [アドレス]}"""
+        out = {}
+        for dev, _ in self.dhcp6_bindings(cfg):
+            try:
+                for e in json.loads(self.sw.sh('ip', '-j', '-6', 'addr', 'show', 'dev', dev, 'scope', 'global').stdout or '[]'):
+                    out.setdefault(dev, []).extend(a['local'] for a in e.get('addr_info', []) if not a.get('tentative'))
+            except (ValueError, KeyError):
+                pass
+        return out
+
+    def sync_dhcp6_server(self, cfg):
+        """ipv6 dhcp pool を kea-dhcp6 にする。設定が変わった時か、止まっていた時（5 秒おき）だけ起動し直す"""
+        sw = self.sw
+        conf = dhcp.render_kea6(cfg.get('dhcp6', {}), self.dhcp6_bindings(cfg), self.dhcp6_iface_prefixes(cfg), KEA6_LEASES, self.dhcp6_global_addrs(cfg))
+        running = sw.sh('pidof', 'kea-dhcp6').returncode == 0
+        if conf == self.kea6_conf and (running or not conf or time.time() - self.kea6_started < 5):
+            return
+        sw.sh('pkill', '-x', 'kea-dhcp6')
+        self.kea6_conf = conf
+        if not conf:
+            return
+        self.kea6_started = time.time()
+        try:
+            os.makedirs('/run/kea', exist_ok=True)
+            with open(KEA6_CONF, 'w') as f:
+                f.write(conf)
+            subprocess.Popen(['kea-dhcp6', '-c', KEA6_CONF], stdout=subprocess.DEVNULL, stderr=open('/run/fnl-kea6.log', 'a'),
+                             stdin=subprocess.DEVNULL, start_new_session=True,
+                             env=dict(os.environ, KEA_PIDFILE_DIR='/run/kea', KEA_LOCKFILE_DIR='/run/kea'))
+        except OSError:
+            print('l3: kea-dhcp6を起動できません', flush=True)
+
+    def sync_dhcp6_relay(self, cfg):
+        """ipv6 dhcp relay destination を、リレー（fnl-dhcp6-relay）にする。設定が変わった時か、止まっていた時だけ起動し直す"""
+        sw = self.sw
+        mapping = {}
+        for dev, holder in self.l3_devices(cfg, self.routed_ports(cfg)).items():
+            if holder.get('dhcp6_relay') and os.path.exists(f'/sys/class/net/{dev}'):
+                mapping[dev] = list(holder['dhcp6_relay'])
+        want = json.dumps(mapping, sort_keys=True) if mapping else ''
+        running = sw.sh('pgrep', '-f', 'fnl-dhcp6-relay').returncode == 0
+        if want == self.relay6_state and (running or not want):
+            return
+        sw.sh('pkill', '-f', 'fnl-dhcp6-relay')
+        self.relay6_state = want
+        if not want:
+            return
+        try:
+            subprocess.Popen(['python3', '/usr/local/bin/fnl-dhcp6-relay', want], stdout=subprocess.DEVNULL, stderr=open('/run/fnl-dhcp6-relay.log', 'a'),
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            print('l3: fnl-dhcp6-relayを起動できません', flush=True)
 
     def sync_dhcp_server(self, cfg):
         """ip dhcp pool を dnsmasq（DHCP だけ）にする。設定が変わった時か、止まっていた時だけ起動し直す"""
@@ -1965,6 +2971,21 @@ class L3Plugin:
         out = self.sw.sh('ip', '-4', '-o', 'addr', 'show', 'dev', name.lower()).stdout.split()
         return out[3].split('/')[0] if len(out) >= 4 else None
 
+    def addr6_of(self, name):
+        """IPv6 のトンネルの送信元：アドレスならそのまま、デバイス名ならそのグローバルアドレス。無ければ None"""
+        if not name:
+            return None
+        if ':' in name:
+            return name
+        try:
+            for e in json.loads(self.sw.sh('ip', '-j', '-6', 'addr', 'show', 'dev', name.lower(), 'scope', 'global').stdout or '[]'):
+                for a in e.get('addr_info', []):
+                    if not a.get('tentative'):
+                        return a['local']
+        except (ValueError, KeyError):
+            pass
+        return None
+
     def dev_of(self, addr):
         for line in self.sw.sh('ip', '-4', '-o', 'addr', 'show').stdout.splitlines():
             w = line.split()
@@ -1989,7 +3010,7 @@ class L3Plugin:
     def sync_ipsec(self, cfg):
         """interface Tunnel のデバイス（GRE・VTI）とそのアドレス、crypto map・tunnel protection を swanctl.conf にして、charon に読ませる（設定が無い間は charon も動かさない）"""
         sw = self.sw
-        tunnels = ipsec.tunnel_specs(self.tunnel_view(cfg), self.addr_of)
+        tunnels = ipsec.tunnel_specs(self.tunnel_view(cfg), self.addr_of, self.addr6_of)
         made = ipsec.sync_tunnel_devices(sw.sh, self.tunnel_devs, tunnels, self.dev_of)
         for n, t in cfg.get('tunnels', {}).items():
             dev = f'tunnel{n}'
@@ -2067,18 +3088,22 @@ class L3Plugin:
         if code != 0:
             print('l3: dhcp-helperを起動できません', flush=True)
 
-    def sync_forwarding(self, routing, routed):
+    def sync_forwarding(self, routing, routed, routing6=False):
         """no ip routing の間は、SVI・ルーテッドポートから入るパケットの転送を止める（コンテナの ip_forward は
         コンテナからは切り替えられないので、nftablesで止める）。ブリッジの中のL2転送には触れない"""
-        state = (routing, tuple(sorted(routed)))
+        state = (routing, tuple(sorted(routed)), routing6)
         if state == self.forward_state:
             return
         sw = self.sw
         sw.sh('nft', 'delete', 'table', 'inet', NFT_TABLE)
-        if not routing:
-            rules = ['iifname "vlan*" drop']
-            if routed:
-                rules.append('iifname { ' + ', '.join(f'"{n}"' for n in sorted(routed)) + ' } drop')
+        if not routing or not routing6:
+            rules = []
+            for family, on in (('ipv4', routing), ('ipv6', routing6)):
+                if on:
+                    continue
+                rules.append(f'meta nfproto {family} iifname "vlan*" drop')
+                if routed:
+                    rules.append(f'meta nfproto {family} iifname {{ ' + ', '.join(f'"{n}"' for n in sorted(routed)) + ' } drop')
             body = '\n'.join(f'    {r}' for r in rules)
             script = (
                 f'table inet {NFT_TABLE} {{\n  chain forward {{\n    type filter hook forward priority -10; policy accept;\n{body}\n  }}\n}}\n'
@@ -2133,6 +3158,7 @@ class L3Plugin:
         # zebraが入れた経路はカーネルに残る。FRRが入れた経路（static=196、zebra=11）を消す
         for proto in ('196', '11'):
             sw.sh('ip', 'route', 'flush', 'proto', proto)
+            sw.sh('ip', '-6', 'route', 'flush', 'proto', proto)
 
     def sync_frr(self, cfg, routing):
         running = self.frr_running()
@@ -2175,6 +3201,29 @@ class L3Plugin:
         if result.returncode != 0:
             print(f'l3: FRRのaccess-listを入れられません: {(result.stderr or result.stdout).strip()}', flush=True)
 
+    def sync_routes6(self, cfg, running):
+        """FRRの IPv6 の静的経路を、設定（routes6）にそろえる"""
+        have = set()
+        for line in running.splitlines():
+            m = re.fullmatch(r'ipv6 route (\S+) (\S+)((?: \S+)*)', line.strip())
+            if m:
+                rest = m.group(3).split()
+                dev = next((x for x in rest if not x.isdigit()), None)
+                ad = next((int(x) for x in rest if x.isdigit()), None)
+                have.add((m.group(1), m.group(2), dev, ad))
+        want = {(r['net'], r['nh'], r.get('if'), r.get('ad') or None) for r in self.routes6(cfg)}
+        if have == want:
+            return
+        fmt = lambda t: f'{t[0]} {t[1]}' + (f' {t[2]}' if t[2] else '') + (f' {t[3]}' if t[3] else '')
+        cmds = ['-c', 'configure terminal']
+        for t in sorted(have - want, key=str):
+            cmds += ['-c', f'no ipv6 route {fmt(t)}']
+        for t in sorted(want - have, key=str):
+            cmds += ['-c', f'ipv6 route {fmt(t)}']
+        result = self.sw.sh('vtysh', *cmds, timeout=10)
+        if result.returncode != 0:
+            print(f'l3: IPv6 の静的経路を入れられません: {result.stderr.strip() or result.stdout.strip()}', flush=True)
+
     def sync_routes(self, cfg):
         """FRRの静的経路を、設定（routes）にそろえる（FRRが再起動して経路を失っていても戻る）"""
         sw = self.sw
@@ -2187,6 +3236,8 @@ class L3Plugin:
             if m:
                 have.add((m.group(1), m.group(2)))
         self.sync_frr_acls(cfg, out.stdout)
+        self.sync_routes6(cfg, out.stdout)
+        self.sync_ra(cfg, out.stdout)
         want = {(r['net'], r['nh']) for r in self.routes(cfg)}
         if have == want:
             return

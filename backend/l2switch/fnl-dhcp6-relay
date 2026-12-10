@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""DHCPv6 リレーエージェント（ipv6 dhcp relay destination、2026-12-10〜。L3 スイッチ・ルーターで共通）
+
+RFC 8415 のリレー。クライアント側のインターフェースで受けた要求（ff02::1:2 宛て）を、Relay-Forward に包んで、サーバーへ送る。
+サーバーからの Relay-Reply は、中身を取り出して、クライアントへ返す（Interface-ID で、返すインターフェースを決める）。
+  使い方: fnl-dhcp6-relay '{"vlan10": ["2001:db8:100::1"], "vlan11": ["ff02::1:2%eth2"]}'    （クライアント側のインターフェース → サーバー）
+"""
+import json
+import select
+import socket
+import struct
+import sys
+
+SERVER_PORT, CLIENT_PORT = 547, 546
+ALL_AGENTS = 'ff02::1:2'
+RELAY_FORW, RELAY_REPL = 12, 13
+OPT_RELAY_MSG, OPT_INTERFACE_ID = 9, 18
+CLIENT_MSGS = {1, 3, 4, 5, 6, 8, 9, 11}   # Solicit・Request・Confirm・Renew・Rebind・Release・Decline・Information-Request
+IPV6_PKTINFO = 50
+IPV6_RECVPKTINFO = 49
+
+
+def opt(code, data):
+    return struct.pack('!HH', code, len(data)) + data
+
+
+def parse_opts(data):
+    out, i = {}, 0
+    while i + 4 <= len(data):
+        code, n = struct.unpack('!HH', data[i:i + 4])
+        out.setdefault(code, data[i + 4:i + 4 + n])
+        i += 4 + n
+    return out
+
+
+def global_address(dev):
+    """そのインターフェースのグローバルな IPv6 アドレス（リレーの link-address）。無ければ ::"""
+    import subprocess
+    try:
+        out = subprocess.run(['ip', '-j', '-6', 'addr', 'show', 'dev', dev, 'scope', 'global'], capture_output=True, text=True, timeout=5).stdout
+        for e in json.loads(out or '[]'):
+            for a in e.get('addr_info', []):
+                if not a.get('tentative'):
+                    return socket.inet_pton(socket.AF_INET6, a['local'])
+    except (OSError, ValueError, KeyError):
+        pass
+    return b'\0' * 16
+
+
+def main(argv):
+    mapping = json.loads(argv[1])
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.IPPROTO_IPV6, IPV6_RECVPKTINFO, 1)
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 8)
+    sock.bind(('::', SERVER_PORT))
+    for dev in mapping:
+        try:
+            ifindex = socket.if_nametoindex(dev)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, socket.inet_pton(socket.AF_INET6, ALL_AGENTS) + struct.pack('@I', ifindex))
+        except OSError as e:
+            print(f'fnl-dhcp6-relay: {dev}: {e}', file=sys.stderr, flush=True)
+    while True:
+        select.select([sock], [], [])
+        data, anc, _, src = sock.recvmsg(2048, 256)
+        if not data:
+            continue
+        ifindex = 0
+        for level, kind, value in anc:
+            if level == socket.IPPROTO_IPV6 and kind == IPV6_PKTINFO:
+                ifindex = struct.unpack('@16sI', value)[1]
+        try:
+            dev = socket.if_indextoname(ifindex)
+        except OSError:
+            continue
+        mtype = data[0]
+        if mtype in CLIENT_MSGS and dev in mapping:
+            link = global_address(dev)
+            peer = socket.inet_pton(socket.AF_INET6, src[0].split('%')[0])
+            msg = bytes([RELAY_FORW, 0]) + link + peer + opt(OPT_INTERFACE_ID, dev.encode()) + opt(OPT_RELAY_MSG, data)
+            for dest in mapping[dev]:
+                host, _, scope = dest.partition('%')
+                try:
+                    sock.sendto(msg, (host, SERVER_PORT, 0, socket.if_nametoindex(scope) if scope else 0))
+                except OSError as e:
+                    print(f'fnl-dhcp6-relay: {dest}: {e}', file=sys.stderr, flush=True)
+        elif mtype == RELAY_REPL and len(data) >= 34:
+            peer = socket.inet_ntop(socket.AF_INET6, data[18:34])
+            opts = parse_opts(data[34:])
+            inner = opts.get(OPT_RELAY_MSG)
+            out_dev = opts.get(OPT_INTERFACE_ID, b'').decode(errors='replace')
+            if not inner or out_dev not in mapping:
+                continue
+            try:
+                sock.sendto(inner, (peer, CLIENT_PORT, 0, socket.if_nametoindex(out_dev)))
+            except OSError as e:
+                print(f'fnl-dhcp6-relay: reply to {peer}: {e}', file=sys.stderr, flush=True)
+
+
+if __name__ == '__main__':
+    main(sys.argv)

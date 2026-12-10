@@ -401,7 +401,13 @@ class Proxy:
                 # プールのモードで、本物のコマンド：プールを抜けて、本物へ（Cisco と同じ）
                 self.left_own = [self.own, b'']
                 self.own = None
-            self.submitted = line
+            fixed = rtext.alias_line(line, lambda n: os.path.exists(f'/sys/class/net/{n}'))
+            if fixed is not None:
+                # interface e1 → interface eth1（FRR は、無い名前の interface も黙って作り、そこへ打った ip address は、どこにも付かない）
+                self.submitted = line = fixed
+                b = b'\x05\x15' + fixed.encode() + b
+            else:
+                self.submitted = line
             if self.burst and line.strip():
                 # 貼り付けの最中：本物のプロンプトが戻る前に次の行を扱うと、モードの追跡が古いまま、
                 # 次の行（crypto・ip nat など、こちらのコマンド）を本物に渡してしまう

@@ -16,15 +16,17 @@
 #   fnl/l3switch:13（2026-12-07〜）：NAT（nat.py、nftables）。変換表のクリアに conntrack を入れた
 #   fnl/l3switch:13 に、DHCP サーバー（ip dhcp pool、dhcp.py、dnsmasq）も含める（2026-12-08。土台は l2switch:16）
 #   fnl/l3switch:13 に、IPsec（crypto isakmp / ipsec / map、interface Tunnel の GRE・GRE over IPsec・VTI。strongSwan、ipsec.py）も含める（2026-12-08）
+#   fnl/l3switch:14（2026-12-10〜）：IPv6（ipv6 unicast-routing、ipv6 address、ipv6 route、OSPFv3＝ospf6d、RIPng＝ripngd、RA、ACL、show ipv6 …、ping・traceroute ipv6）。
+#     DHCPv6 は Kea の kea-dhcp6（アドレス・ステートレス・プレフィックス委任）、リレーは fnl-dhcp6-relay。IPv6 のトンネル（ip6gre）
 #
-#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:16 .                      ← リポジトリのルートで
-#   docker build -f backend/l2switch/Dockerfile.l3 -t fnl/l3switch:13 .
-ARG BASE=fnl/l2switch:16
+#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:17 .                      ← リポジトリのルートで
+#   docker build -f backend/l2switch/Dockerfile.l3 -t fnl/l3switch:14 .
+ARG BASE=fnl/l2switch:17
 FROM ${BASE}
-RUN apk add --no-cache frr nftables dhcp-helper conntrack-tools dnsmasq strongswan \
+RUN apk add --no-cache frr nftables dhcp-helper conntrack-tools dnsmasq strongswan kea-dhcp6 \
  && printf 'bypass-lan {\n  load = no\n}\n' > /etc/strongswan.d/charon/bypass-lan.conf \
- && sed -i 's/^ospfd=no/ospfd=yes/; s/^bgpd=no/bgpd=yes/; s/^ripd=no/ripd=yes/; s/^vrrpd=no/vrrpd=yes/' /etc/frr/daemons
-COPY backend/l2switch/l3.py backend/l2switch/acl.py backend/l2switch/nat.py backend/l2switch/dhcp.py backend/l2switch/ipsec.py /usr/local/bin/
+ && sed -i 's/^ospfd=no/ospfd=yes/; s/^bgpd=no/bgpd=yes/; s/^ripd=no/ripd=yes/; s/^ospf6d=no/ospf6d=yes/; s/^ripngd=no/ripngd=yes/; s/^vrrpd=no/vrrpd=yes/' /etc/frr/daemons
+COPY backend/l2switch/l3.py backend/l2switch/acl.py backend/l2switch/nat.py backend/l2switch/dhcp.py backend/l2switch/ipsec.py backend/l2switch/routeview.py backend/l2switch/fnl-dhcp6-relay /usr/local/bin/
 # 入っているパッケージが増えたので、一覧を作り直す（LICENSE などは、土台のイメージにある）
 COPY backend/docker/collect-licenses.sh /tmp/collect-licenses.sh
 RUN sh /tmp/collect-licenses.sh /licenses && rm /tmp/collect-licenses.sh

@@ -18,15 +18,17 @@ import acl
 import dhcp
 import ipsec
 import nat
+import routeview
 
 RUN_DIR = os.environ.get('FNL_RT_RUN', '/run/fnl-rt')
 RUNNING = os.path.join(RUN_DIR, 'running.json')
 FRR_CONF = os.environ.get('FNL_RT_FRR_CONF', '/etc/frr/frr.conf')
 LEASES = os.path.join(RUN_DIR, 'dnsmasq.leases')
+KEA6_LEASES = os.environ.get('FNL_RT_KEA6_LEASES', '/var/lib/kea/fnl-dhcp6.leases')
 
 
 def default_cfg():
-    return {'interfaces': {}, 'nat': {}, 'dhcp': {}, 'ipsec': {}}
+    return {'interfaces': {}, 'nat': {}, 'dhcp': {}, 'ipsec': {}, 'acls6': {}, 'dhcp6': {}}
 
 
 # ---- frr.conf / show running-config の行 ----
@@ -38,6 +40,7 @@ def split_config(text):
     lines = text.splitlines()
     iface = None
     pool = None
+    blk6 = None   # ('acl6'|'dhcp6', 名前)：ipv6 access-list・ipv6 dhcp pool の中
     reader = ipsec.ConfigReader(cfg['ipsec'])
     for line in lines:
         s = line.rstrip()
@@ -46,6 +49,21 @@ def split_config(text):
                 reader.feed(s)
                 continue
             reader.end()
+        if blk6 is not None:
+            if s.startswith(' ') and s.strip():
+                words = s.split()
+                try:
+                    if blk6[0] == 'acl6':
+                        text_, seq = acl.entry_text6(words[:-2] if len(words) > 2 and words[-2] == 'sequence' else words)
+                        seq = int(words[-1]) if len(words) > 2 and words[-2] == 'sequence' and words[-1].isdigit() else seq
+                        ents = cfg['acls6'][blk6[1]]['entries']
+                        ents.append({'seq': seq or (max((e['seq'] for e in ents), default=0) // acl.SEQ_STEP + 1) * acl.SEQ_STEP, 'text': text_})
+                    elif words[0] in dhcp.POOL6_COMMANDS:
+                        dhcp.apply_pool6_command(cfg['dhcp6']['pools'][blk6[1]], words[0], words[1:])
+                except (acl.AclError, dhcp.DhcpError):
+                    pass
+                continue
+            blk6 = None
         if pool is not None:
             if s.startswith(' ') and s.strip():
                 words = s.split()
@@ -81,9 +99,37 @@ def split_config(text):
                 if m:
                     cfg['interfaces'].setdefault(iface, {})['crypto_map'] = m.group(1)
                     continue
+                m = re.match(r'^ ipv6 traffic-filter (\S+) (in|out)$', s)
+                if m:
+                    cfg['interfaces'].setdefault(iface, {})['acl6_' + m.group(2)] = m.group(1)
+                    continue
+                m = re.match(r'^ ipv6 dhcp server (\S+)$', s)
+                if m:
+                    cfg['interfaces'].setdefault(iface, {})['dhcp6_server'] = m.group(1)
+                    continue
+                m = re.match(r'^ ipv6 dhcp relay destination (\S+?)(?: (\S+))?$', s)
+                if m:
+                    cfg['interfaces'].setdefault(iface, {}).setdefault('dhcp6_relay', []).append(m.group(1) + (f'%{m.group(2)}' if m.group(2) else ''))
+                    continue
                 out.append(line)
                 continue
         words = s.split()
+        m = re.match(r'^ipv6 access-list (\S+)$', s)
+        if m:
+            blk6 = ('acl6', m.group(1))
+            cfg['acls6'].setdefault(m.group(1), {'entries': []})
+            continue
+        m = re.match(r'^ipv6 dhcp pool (\S+)$', s)
+        if m:
+            blk6 = ('dhcp6', m.group(1))
+            cfg['dhcp6'].setdefault('pools', {}).setdefault(m.group(1), {})
+            continue
+        if s.startswith('ipv6 local pool '):
+            try:
+                cfg['dhcp6'].setdefault('local_pools', {})[words[3]] = dhcp.parse_local_pool(words[4:])
+            except (dhcp.DhcpError, IndexError):
+                pass
+            continue
         if s.startswith('ip nat pool '):
             try:
                 name, p = nat.parse_pool(words[3:])
@@ -122,8 +168,18 @@ def split_config(text):
     return '\n'.join(tidy) + ('\n' if text.endswith('\n') else ''), cfg
 
 
+def acl6_lines(acls6):
+    out = []
+    for name in sorted(acls6):
+        out.append(f'ipv6 access-list {name}')
+        out += [f' {e["text"]} sequence {e["seq"]}' for e in sorted(acls6[name]['entries'], key=lambda e: e['seq'])]
+        out.append('!')
+    return out
+
+
 def global_lines(cfg):
-    return dhcp.config_lines(cfg.get('dhcp', {})) + nat.config_lines(cfg.get('nat', {})) + ipsec.config_lines(cfg.get('ipsec', {}))
+    return (dhcp.config_lines(cfg.get('dhcp', {})) + dhcp.config_lines6(cfg.get('dhcp6', {})) + acl6_lines(cfg.get('acls6', {}))
+            + nat.config_lines(cfg.get('nat', {})) + ipsec.config_lines(cfg.get('ipsec', {})))
 
 
 def merge_config(text, cfg):
@@ -176,12 +232,49 @@ def iface_lines(v):
         out.append(f' ip nat {v["nat"]}')
     if v.get('crypto_map'):
         out.append(f' crypto map {v["crypto_map"]}')
+    for d in ('in', 'out'):
+        if v.get('acl6_' + d):
+            out.append(f' ipv6 traffic-filter {v["acl6_" + d]} {d}')
+    for dest in v.get('dhcp6_relay', []):
+        out.append(f' ipv6 dhcp relay destination {dest.replace("%", " ")}')
+    if v.get('dhcp6_server'):
+        out.append(f' ipv6 dhcp server {v["dhcp6_server"]}')
     out += ipsec.tunnel_lines(v.get('tunnel', {}))
     return out
 
 
 def iface_sort_key(name):
     return [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', name)]
+
+
+IFACE_ALIAS = re.compile(r'(?:e|et|eth|ethernet|ge|gi|gig|gigabitethernet|fa|fastethernet)\s*(?:\d+/)*(\d+)((?:\.\d+)?)', re.I)
+
+
+def alias_interface_line(line, exists):
+    """`interface e1`・`int Ethernet 1`・`interface gi0/1` のように、Linux の名前（eth1）ではない書き方を、eth1 に直した行にする。
+    直す必要が無ければ None。exists(名前)：その名前のインターフェースがあるか（あるものは直さない。eth1 は eth1 のまま）"""
+    m = re.match(r'^(\s*(?:no\s+)?int\w*\s+)(.+?)\s*$', line, re.I)
+    if not m or not m.group(1).strip().lower().replace('no', '', 1).strip().startswith('int'):
+        return None
+    name = m.group(2)
+    if exists(name):
+        return None
+    a = IFACE_ALIAS.fullmatch(name)
+    if not a or int(a.group(1)) < 1:
+        return None
+    new = f'eth{int(a.group(1))}{a.group(2)}'
+    if not exists(new.split('.')[0]) or new == name:
+        return None
+    return m.group(1) + new
+
+
+def alias_line(line, exists):
+    """FRR には無い、Cisco の書き方を、FRR の書き方に直した行にする（直す必要が無ければ None）：
+    interface e1 → interface eth1、show ip interface brief → show interface brief"""
+    m = re.match(r'^(\s*)sh(?:o(?:w)?)?\s+ip\s+int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+br(?:i(?:e(?:f)?)?)?\s*$', line, re.I)
+    if m:
+        return f'{m.group(1)}show interface brief'
+    return alias_interface_line(line, exists)
 
 
 def resolve_iface(tokens):
@@ -261,11 +354,11 @@ def modify(func):
 # 状況（ctx）：{'mode': 'exec'|'config'|'config-if'|'dhcp'|その他のvtyshのモード, 'iface': 名前, 'pool': 名前}
 
 # 本物の vtysh に無いモード（プロンプトの名前）。Cisco と同じ名前
-OWN_PROMPT = {'dhcp': 'dhcp-config', 'isakmp': 'config-isakmp', 'transform': 'cfg-crypto-trans', 'cmap': 'config-crypto-map', 'ipprofile': 'ipsec-profile'}
+OWN_PROMPT = {'dhcp': 'dhcp-config', 'acl6': 'config-ipv6-acl', 'dhcp6': 'config-dhcpv6', 'isakmp': 'config-isakmp', 'transform': 'cfg-crypto-trans', 'cmap': 'config-crypto-map', 'ipprofile': 'ipsec-profile'}
 OWN_PROMPT.update({k: b['prompt'] for k, b in ipsec.BLOCKS.items()})
 BLOCK_BY_ENTER = {tuple(b['enter']): k for k, b in ipsec.BLOCKS.items() if b['enter']}
 
-KEYWORD_MIN = {'nat': 2, 'dhcp': 2}   # ip n… は FRR の ip nht などと紛れるので、2文字から
+KEYWORD_MIN = {'nat': 2, 'dhcp': 2, 'ipv6': 4}   # ip n… は FRR の ip nht などと紛れるので、2文字から
 
 HELP = {
     'nat': 'NAT configuration commands', 'dhcp': 'Configure DHCP server and relay parameters',
@@ -284,6 +377,9 @@ HELP.update(ipsec.MAP_HELP)
 HELP.update({'ikev2': 'IKEv2 configuration', 'proposal': 'IKEv2 proposal', 'keyring': 'IKEv2 keyring', 'peer': 'Specify a peer', 'address': 'Specify an IP address',
              'pre-shared-key': 'Specify the pre-shared key', 'integrity': 'Integrity hash algorithm', 'authentication': 'Authentication method',
              'identity': 'Identity', 'match': 'Match values', 'aggressive-mode': 'Aggressive mode settings', 'password': 'Password', 'ikev2-profile': 'Specify the IKEv2 profile'})
+HELP.update({'ipv6': 'IPv6 configuration commands', 'access-list': 'Configure an IPv6 access list', 'traffic-filter': 'Filter IPv6 traffic',
+             'local': 'IPv6 local pool', 'server': 'Enable DHCPv6 server on this interface', 'relay': 'Relay DHCPv6 requests to a server',
+             'prefix-delegation': 'IPv6 prefix delegation', 'permit': 'Specify packets to forward', 'deny': 'Specify packets to reject'})
 HELP['transform-set'] = 'Define transform and settings'
 HELP['policy'] = 'Set policy for an ISAKMP protection suite'
 HELP['profile'] = 'Show IPSEC profiles / define an IPsec profile'
@@ -378,8 +474,31 @@ def _entries():
           (glob, ['crypto', 'key', 'zeroize'], 'key_zero'),
           (('exec', 'config'), ['crypto', 'pki', 'authenticate'], 'pki_auth'),
           (('exec', 'config'), ['crypto', 'pki', 'enroll'], 'pki_enroll')]
-    for m in ('dhcp', 'isakmp', 'transform', 'cmap', 'ipprofile'):
+    for m in ('dhcp', 'dhcp6', 'acl6', 'isakmp', 'transform', 'cmap', 'ipprofile'):
         E += [((m,), ['exit'], 'pool_exit')]
+    # ---- IPv6 の ACL・DHCPv6（2026-12-10〜。L3 スイッチと同じ書き方）----
+    for m in ('exec', 'config'):
+        E += [((m,), ['show', 'ip', 'route'], 'show_route'),
+              ((m,), ['show', 'ipv6', 'route'], 'show_route'),
+              ((m,), ['show', 'ipv6', 'access-list'], 'show_acl6'),
+              ((m,), ['show', 'ipv6', 'dhcp', 'binding'], 'show_binding6'),
+              ((m,), ['show', 'ipv6', 'dhcp', 'pool'], 'show_pool6'),
+              ((m,), ['show', 'ipv6', 'local', 'pool'], 'show_local_pool')]
+    E += [(glob, ['ipv6', 'access-list'], 'acl6_enter'),
+          (glob, ['no', 'ipv6', 'access-list'], 'acl6_del'),
+          (glob, ['ipv6', 'local', 'pool'], 'local_pool'),
+          (glob, ['no', 'ipv6', 'local', 'pool'], 'local_pool_del'),
+          (glob, ['ipv6', 'dhcp', 'pool'], 'dhcp6_pool'),
+          (glob, ['no', 'ipv6', 'dhcp', 'pool'], 'dhcp6_pool_del'),
+          (('acl6',), ['permit'], 'acl6_line'), (('acl6',), ['deny'], 'acl6_line'), (('acl6',), ['no'], 'acl6_no'),
+          (('config-if',), ['ipv6', 'traffic-filter'], 'if_tf'),
+          (('config-if',), ['no', 'ipv6', 'traffic-filter'], 'if_no_tf'),
+          (('config-if',), ['ipv6', 'dhcp', 'server'], 'if_d6server'),
+          (('config-if',), ['no', 'ipv6', 'dhcp', 'server'], 'if_no_d6server'),
+          (('config-if',), ['ipv6', 'dhcp', 'relay', 'destination'], 'if_d6relay'),
+          (('config-if',), ['no', 'ipv6', 'dhcp', 'relay', 'destination'], 'if_no_d6relay')]
+    for w in dhcp.POOL6_COMMANDS:
+        E += [(('dhcp6',), [w], 'pool6_cmd'), (('dhcp6',), ['no', w], 'pool6_no_cmd')]
     return E
 
 
@@ -407,6 +526,8 @@ def match(ctx, words):
                 best = (name, ew, words[len(ew):])
     if best and best[0] in ('if_inside', 'if_outside', 'if_no_nat') and best[2]:
         return None   # ip nat inside の後ろに何か付くなら、source …（グローバル）の書きかけ
+    if best and best[0] in ('acl6_enter', 'acl6_del') and len(best[2]) != 1:
+        return None   # ipv6 access-list NAME seq … permit …：FRR の、経路用の ACL
     return best
 
 
@@ -488,7 +609,7 @@ class Ext:
         name, ew, rest = m
         try:
             out, new = getattr(self, 'do_' + name)(c2, ew, rest)
-        except (nat.NatError, dhcp.DhcpError, ipsec.IpsecError) as e:
+        except (nat.NatError, dhcp.DhcpError, ipsec.IpsecError, acl.AclError) as e:
             msg = str(e)
             return (msg if msg.startswith('%') else '% ' + msg), ctx
         if c2 is not ctx and new is c2:
@@ -646,6 +767,181 @@ class Ext:
 
     def do_pool_exit(self, ctx, ew, rest):
         return '', {'mode': 'config', 'iface': None, 'pool': None}
+
+    # ---- 経路表（管理用の eth0 の行を隠す） ----
+    def do_show_route(self, ctx, ew, rest):
+        return routeview.hide_mgmt_routes(self.sys.real_show(' '.join(ew + rest))), ctx
+
+    # ---- IPv6 の ACL・DHCPv6 ----
+    def do_show_acl6(self, ctx, ew, rest):
+        out = []
+        counters = acl.parse_counters(self.sys.nft_list('ip6', 'fnl_acl6'))
+        for name in sorted(load().get('acls6', {})):
+            if rest and name != rest[0]:
+                continue
+            out.append(f'IPv6 access list {name}')
+            for e in sorted(load()['acls6'][name]['entries'], key=lambda e: e['seq']):
+                hits = counters.get((name, e['seq']), 0)
+                out.append(f'    {e["text"]} sequence {e["seq"]}' + (f' ({hits} matches)' if hits else ''))
+        return '\n'.join(out), ctx
+
+    def do_show_binding6(self, ctx, ew, rest):
+        return dhcp.show_binding6(self.sys.leases6()), ctx
+
+    def do_show_pool6(self, ctx, ew, rest):
+        cfg = load()
+        return dhcp.show_pool6(cfg.get('dhcp6', {}), dhcp6_bindings(cfg), self.sys.leases6(), rest[0] if rest else None), ctx
+
+    def do_show_local_pool(self, ctx, ew, rest):
+        return dhcp.show_local_pool(load().get('dhcp6', {}), self.sys.leases6(), rest[0] if rest else None), ctx
+
+    def do_acl6_enter(self, ctx, ew, rest):
+        modify(lambda cfg: cfg['acls6'].setdefault(rest[0], {'entries': []}))
+        return '', self._own('acl6', pool=rest[0])
+
+    def do_acl6_del(self, ctx, ew, rest):
+        def f(cfg):
+            cfg['acls6'].pop(rest[0], None)
+        modify(f)
+        return '', ctx
+
+    def do_acl6_line(self, ctx, ew, rest):
+        tokens = [ew[0]] + rest
+        text_, seq = acl.entry_text6(tokens)
+
+        def f(cfg):
+            ents = cfg['acls6'].setdefault(ctx['pool'], {'entries': []})['entries']
+            if seq is None and any(e['text'] == text_ for e in ents):
+                return '% Duplicate sequence number'
+            if seq is not None and any(e['seq'] == seq for e in ents):
+                return '% Duplicate sequence number'
+            n = seq or (max((e['seq'] for e in ents), default=0) // acl.SEQ_STEP + 1) * acl.SEQ_STEP
+            ents.append({'seq': n, 'text': text_})
+            ents.sort(key=lambda e: e['seq'])
+            return ''
+        return modify(f), ctx
+
+    def do_acl6_no(self, ctx, ew, rest):
+        if not rest:
+            raise acl.AclError('Incomplete command.')
+        if len(rest) == 1 and rest[0].isdigit():
+            match_ = lambda e: e['seq'] == int(rest[0])  # noqa: E731
+        else:
+            text_, seq = acl.entry_text6(rest)
+            match_ = lambda e: (seq is not None and e['seq'] == seq) or (seq is None and e['text'] == text_)  # noqa: E731
+
+        def f(cfg):
+            ents = cfg['acls6'].get(ctx['pool'], {}).get('entries', [])
+            ents[:] = [e for e in ents if not match_(e)]
+        modify(f)
+        return '', ctx
+
+    def do_local_pool(self, ctx, ew, rest):
+        if not rest or not re.fullmatch(r'[\w.-]{1,32}', rest[0]):
+            raise dhcp.DhcpError('% Incomplete command.' if not rest else "% Invalid input detected at '^' marker.")
+        pool = dhcp.parse_local_pool(rest[1:])
+        modify(lambda cfg: cfg['dhcp6'].setdefault('local_pools', {}).__setitem__(rest[0], pool))
+        return '', ctx
+
+    def do_local_pool_del(self, ctx, ew, rest):
+        def f(cfg):
+            d = cfg['dhcp6']
+            d.get('local_pools', {}).pop(rest[0] if rest else '', None)
+            for p in d.get('pools', {}).values():
+                if p.get('pd_pool') == (rest[0] if rest else ''):
+                    p.pop('pd_pool')
+            prune6(cfg)
+        modify(f)
+        return '', ctx
+
+    def do_dhcp6_pool(self, ctx, ew, rest):
+        if len(rest) != 1 or not re.fullmatch(r'[\w.-]{1,32}', rest[0]):
+            raise dhcp.DhcpError('% Incomplete command.' if not rest else "% Invalid input detected at '^' marker.")
+        modify(lambda cfg: cfg['dhcp6'].setdefault('pools', {}).setdefault(rest[0], {}))
+        return '', self._own('dhcp6', pool=rest[0])
+
+    def do_dhcp6_pool_del(self, ctx, ew, rest):
+        def f(cfg):
+            cfg['dhcp6'].get('pools', {}).pop(rest[0] if rest else '', None)
+            prune6(cfg)
+        modify(f)
+        return '', ctx
+
+    def do_pool6_cmd(self, ctx, ew, rest):
+        def f(cfg):
+            p = cfg['dhcp6'].setdefault('pools', {}).setdefault(ctx['pool'], {})
+            dhcp.apply_pool6_command(p, ew[0], rest, local_pools=set(cfg['dhcp6'].get('local_pools', {})))
+        modify(f)
+        return '', ctx
+
+    def do_pool6_no_cmd(self, ctx, ew, rest):
+        def f(cfg):
+            p = cfg['dhcp6'].setdefault('pools', {}).setdefault(ctx['pool'], {})
+            dhcp.apply_pool6_command(p, ew[1], rest, negate=True)
+        modify(f)
+        return '', ctx
+
+    def _if_set(self, ctx, key, value):
+        def f(cfg):
+            v = cfg['interfaces'].setdefault(ctx['iface'], {})
+            if value is None:
+                v.pop(key, None)
+            else:
+                v[key] = value
+        modify(f)
+        return '', ctx
+
+    def do_if_tf(self, ctx, ew, rest):
+        if len(rest) != 2 or rest[1].lower() not in ('in', 'out'):
+            raise acl.AclError('Incomplete command.' if len(rest) < 2 else "Invalid input detected at '^' marker.")
+        return self._if_set(ctx, 'acl6_' + rest[1].lower(), rest[0])
+
+    def do_if_no_tf(self, ctx, ew, rest):
+        if not rest or rest[-1].lower() not in ('in', 'out'):
+            raise acl.AclError('Incomplete command.' if not rest else "Invalid input detected at '^' marker.")
+        return self._if_set(ctx, 'acl6_' + rest[-1].lower(), None)
+
+    def do_if_d6server(self, ctx, ew, rest):
+        if not rest:
+            raise dhcp.DhcpError('% Incomplete command.')
+        return self._if_set(ctx, 'dhcp6_server', rest[0])
+
+    def do_if_no_d6server(self, ctx, ew, rest):
+        return self._if_set(ctx, 'dhcp6_server', None)
+
+    def _relay_entry(self, rest):
+        import ipaddress
+        if not rest:
+            raise dhcp.DhcpError('% Incomplete command.')
+        try:
+            addr = ipaddress.IPv6Address(rest[0])
+        except ValueError:
+            raise dhcp.DhcpError("% Invalid input detected at '^' marker.")
+        dev = rest[1] if len(rest) > 1 else None
+        if (addr.is_link_local or addr.is_multicast) and not dev:
+            raise dhcp.DhcpError('% A link-local or multicast destination needs an outgoing interface')
+        return addr.compressed + (f'%{dev}' if dev else '')
+
+    def do_if_d6relay(self, ctx, ew, rest):
+        entry = self._relay_entry(rest)
+
+        def f(cfg):
+            lst = cfg['interfaces'].setdefault(ctx['iface'], {}).setdefault('dhcp6_relay', [])
+            if entry not in lst:
+                lst.append(entry)
+        modify(f)
+        return '', ctx
+
+    def do_if_no_d6relay(self, ctx, ew, rest):
+        entry = self._relay_entry(rest)
+
+        def f(cfg):
+            v = cfg['interfaces'].setdefault(ctx['iface'], {})
+            v['dhcp6_relay'] = [x for x in v.get('dhcp6_relay', []) if x != entry]
+            if not v['dhcp6_relay']:
+                v.pop('dhcp6_relay')
+        modify(f)
+        return '', ctx
 
     # ---- IPsec（crypto isakmp / ipsec / map） ----
     def _own(self, mode, **kw):
@@ -904,6 +1200,23 @@ def prune(cfg):
             d.pop(k)
 
 
+def prune6(cfg):
+    d = cfg.get('dhcp6', {})
+    if 'pools' in d and not d['pools']:
+        d.pop('pools')
+    if 'local_pools' in d and not d['local_pools']:
+        d.pop('local_pools')
+
+
+def dhcp6_bindings(cfg):
+    """ipv6 dhcp server を付けたインターフェース [(デバイス, プール名)]"""
+    return [(n, v['dhcp6_server']) for n, v in sorted(cfg.get('interfaces', {}).items()) if v.get('dhcp6_server')]
+
+
+def acl6_applications(cfg):
+    return [(n, d, v['acl6_' + d]) for n, v in sorted(cfg.get('interfaces', {}).items()) for d in ('in', 'out') if v.get('acl6_' + d)]
+
+
 def roles(cfg):
     inside = {n for n, v in cfg.get('interfaces', {}).items() if v.get('nat') == 'inside'}
     outside = {n for n, v in cfg.get('interfaces', {}).items() if v.get('nat') == 'outside'}
@@ -977,6 +1290,11 @@ class System:
         # 先頭の「Building configuration...」などは残す（vtysh と同じ見た目）
         return '\n'.join(x for x in lines if not x.startswith('% Can\'t open configuration file') and 'processing failure' not in x) + '\n'
 
+    def real_show(self, command):
+        import subprocess
+        r = subprocess.run([self.REAL_VTYSH, '-c', command], capture_output=True, text=True, timeout=15)
+        return (r.stdout + r.stderr).rstrip('\n') + '\n'
+
     def conntrack(self):
         import subprocess
         try:
@@ -1015,6 +1333,20 @@ class System:
             return None
         w = out.split()
         return w[3].split('/')[0] if len(w) >= 4 else None
+
+    def leases6(self):
+        try:
+            with open(KEA6_LEASES) as f:
+                return f.read()
+        except OSError:
+            return ''
+
+    def nft_list(self, family, table):
+        import subprocess
+        try:
+            return subprocess.run(['nft', 'list', 'table', family, table], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
 
     def clear_leases(self):
         import subprocess

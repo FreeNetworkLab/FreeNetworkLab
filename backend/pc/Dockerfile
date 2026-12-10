@@ -6,13 +6,17 @@
 #
 #   fnl/pc:3（2026-12-02）：すべてのポートが既定で DHCP（線の抜き差しに合わせて取り直す）。802.1X は /etc/fnl-pc/wpa_supplicant.conf（ホスト側に残る）。起動は fnl-pc-start
 #
-#   docker build -f backend/pc/Dockerfile -t fnl/pc:3 .      ← リポジトリのルートで
+#   fnl/pc:4（2026-12-10）：DHCPv6 クライアント（`dhcp6 [-s] ポート`。BusyBox の udhcpc6）。L3 スイッチの ipv6 dhcp pool に対応
+#
+#   docker build -f backend/pc/Dockerfile -t fnl/pc:4 .      ← リポジトリのルートで
 FROM alpine:3.22
 RUN apk add --no-cache wpa_supplicant
 COPY backend/pc/udhcpc.script /usr/share/udhcpc/default.script
 COPY backend/pc/fnl-pc-start /usr/local/bin/fnl-pc-start
 COPY backend/pc/fnl-pc-shrc /etc/fnl-pc-shrc
-RUN chmod 755 /usr/share/udhcpc/default.script /usr/local/bin/fnl-pc-start
+COPY backend/pc/udhcpc6.script /usr/share/udhcpc/udhcpc6.script
+COPY backend/pc/dhcp6 /usr/local/bin/dhcp6
+RUN chmod 755 /usr/share/udhcpc/default.script /usr/share/udhcpc/udhcpc6.script /usr/local/bin/fnl-pc-start /usr/local/bin/dhcp6
 # コンソール（sh）を開いたとき、案内を出す（BusyBox の ash は、対話のときに $ENV のファイルを読む）
 ENV ENV=/etc/fnl-pc-shrc
 CMD ["/usr/local/bin/fnl-pc-start"]

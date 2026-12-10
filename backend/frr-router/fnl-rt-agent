@@ -7,12 +7,14 @@
 設定は、vtysh の包み（fnl-vtysh）が書く。1秒ごとに見て、変わった時だけ作り直す。
 """
 import ipaddress
+import json
 import os
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, '/usr/local/lib/fnl')
+import acl  # noqa: E402
 import dhcp  # noqa: E402
 import ipsec  # noqa: E402
 import nat  # noqa: E402
@@ -20,6 +22,8 @@ import rtext  # noqa: E402
 
 FRR_RUNNING = '/run/fnl-frr-running.conf'
 DNSMASQ_CONF = os.path.join(rtext.RUN_DIR, 'dnsmasq.conf')
+KEA6_CONF = '/run/kea/fnl-dhcp6.conf'
+RELAY6 = '/usr/local/bin/fnl-dhcp6-relay'
 
 
 def sh(*args, input_=None):
@@ -48,6 +52,10 @@ class Agent:
         self.charon = ipsec.Charon()
         self.pki_server = ipsec.PkiServer()
         self.tunnel_devs = {}
+        self.acl6_state = None
+        self.kea6_conf = None
+        self.kea6_started = 0.0
+        self.relay6_state = None
 
     def tick(self):
         cfg = rtext.load()
@@ -76,6 +84,9 @@ class Agent:
             sh('ip', 'addr', 'del', f'{ip}/32', 'dev', 'lo')
         self.aliases = wanted
         self.sync_dhcp(cfg)
+        self.sync_acl6(cfg)
+        self.sync_dhcp6(cfg)
+        self.sync_relay6(cfg)
         self.sync_ipsec(cfg, acls)
 
     def sync_ipsec(self, cfg, acls):
@@ -100,6 +111,97 @@ class Agent:
         self.charon.apply(conf, sh, files)
         self.pki_server.apply(cfg.get('ipsec', {}))
 
+    def sync_acl6(self, cfg):
+        """IPv6 の ACL（ipv6 access-list・ipv6 traffic-filter）を、nftables の表 ip6 fnl_acl6 にする"""
+        try:
+            script = acl.compile_nft6(cfg.get('acls6', {}), rtext.acl6_applications(cfg))
+        except Exception as e:
+            print(f'fnl-rt-agent: IPv6 の ACL: {e}', flush=True)
+            return
+        if script == self.acl6_state:
+            return
+        sh('nft', 'delete', 'table', 'ip6', 'fnl_acl6')
+        if script:
+            r = sh('nft', '-f', '-', input_=script)
+            if r.returncode != 0:
+                print(f'fnl-rt-agent: nft(IPv6 の ACL): {r.stderr.strip()}', flush=True)
+        self.acl6_state = script
+
+    def global_addrs6(self, bindings):
+        out = {}
+        for dev, _ in bindings:
+            try:
+                for e in json.loads(sh('ip', '-j', '-6', 'addr', 'show', 'dev', dev, 'scope', 'global').stdout or '[]'):
+                    out.setdefault(dev, []).extend(a['local'] for a in e.get('addr_info', []) if not a.get('tentative'))
+            except (ValueError, KeyError):
+                pass
+        return out
+
+    def iface_prefix6(self, dev):
+        """そのインターフェースのグローバルな IPv6 のプレフィックス（ステートレスの DHCPv6 のサブネット）"""
+        try:
+            for e in json.loads(sh('ip', '-j', '-6', 'addr', 'show', 'dev', dev, 'scope', 'global').stdout or '[]'):
+                for a in e.get('addr_info', []):
+                    return str(ipaddress.IPv6Network(f'{a["local"]}/{a["prefixlen"]}', strict=False))
+        except (ValueError, KeyError):
+            pass
+        return None
+
+    def sync_dhcp6(self, cfg):
+        """ipv6 dhcp pool を kea-dhcp6 にする（アドレス・ステートレス・プレフィックス委任）。変わった時か、止まっていた時（5 秒おき）だけ起動し直す"""
+        bindings = rtext.dhcp6_bindings(cfg)
+        prefixes = {dev: p for dev, _ in bindings for p in [self.iface_prefix6(dev)] if p}
+        conf = dhcp.render_kea6(cfg.get('dhcp6', {}), bindings, prefixes, rtext.KEA6_LEASES, self.global_addrs6(bindings))
+        running = sh('pidof', 'kea-dhcp6').returncode == 0
+        if conf == self.kea6_conf and (running or not conf or time.time() - self.kea6_started < 5):
+            return
+        sh('pkill', '-x', 'kea-dhcp6')
+        self.kea6_conf = conf
+        if not conf:
+            return
+        self.kea6_started = time.time()
+        try:
+            os.makedirs('/run/kea', exist_ok=True)
+            with open(KEA6_CONF, 'w') as f:
+                f.write(conf)
+            subprocess.Popen(['kea-dhcp6', '-c', KEA6_CONF], stdout=subprocess.DEVNULL, stderr=open('/run/fnl-kea6.log', 'a'), stdin=subprocess.DEVNULL,
+                             start_new_session=True, env=dict(os.environ, KEA_PIDFILE_DIR='/run/kea', KEA_LOCKFILE_DIR='/run/kea'))
+        except OSError as e:
+            print(f'fnl-rt-agent: kea-dhcp6: {e}', flush=True)
+
+    def sync_relay6(self, cfg):
+        """ipv6 dhcp relay destination を、リレー（fnl-dhcp6-relay）にする"""
+        mapping = {n: list(v['dhcp6_relay']) for n, v in sorted(cfg.get('interfaces', {}).items())
+                   if v.get('dhcp6_relay') and os.path.exists(f'/sys/class/net/{n}')}
+        want = json.dumps(mapping, sort_keys=True) if mapping else ''
+        running = sh('pgrep', '-f', 'fnl-dhcp6-relay').returncode == 0
+        if want == self.relay6_state and (running or not want):
+            return
+        sh('pkill', '-f', 'fnl-dhcp6-relay')
+        self.relay6_state = want
+        if not want:
+            return
+        try:
+            subprocess.Popen(['python3', RELAY6, want], stdout=subprocess.DEVNULL, stderr=open('/run/fnl-dhcp6-relay.log', 'a'),
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            print(f'fnl-rt-agent: fnl-dhcp6-relay: {e}', flush=True)
+
+    def addr6_of(self, name):
+        """IPv6 のトンネルの送信元：アドレスならそのまま、インターフェース名ならそのグローバルアドレス（無ければ None）"""
+        if not name:
+            return None
+        if ':' in name:
+            return name
+        try:
+            for e in json.loads(sh('ip', '-j', '-6', 'addr', 'show', 'dev', name, 'scope', 'global').stdout or '[]'):
+                for a in e.get('addr_info', []):
+                    if not a.get('tentative'):
+                        return a['local']
+        except (ValueError, KeyError):
+            pass
+        return None
+
     def addr_of(self, name):
         """tunnel source：アドレスならそのまま、インターフェース名ならそのアドレス（無ければ None）"""
         if not name:
@@ -118,7 +220,7 @@ class Agent:
 
     def sync_tunnels(self, cfg):
         """interface Tunnel の GRE（素の GRE も）・VTI のデバイスを作り、IPsec の対象（tunnels）を返す"""
-        tunnels = ipsec.tunnel_specs(cfg.get('interfaces', {}), self.addr_of)
+        tunnels = ipsec.tunnel_specs(cfg.get('interfaces', {}), self.addr_of, self.addr6_of)
         for dev in ipsec.sync_tunnel_devices(sh, self.tunnel_devs, tunnels, self.dev_of):
             sh('ip', 'link', 'set', dev, 'up')
         return tunnels

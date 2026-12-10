@@ -89,7 +89,7 @@ describe('buildTopologyContent', () => {
 
   it('スイッチに設定の保存先のbind mountが付き、PCは特権なし・NET_ADMINだけ', () => {
     expect(topo.nodes['l2-switch-1'].binds).toEqual(['switch-config/l2-switch-1:/etc/fnl-switch'])
-    expect(topo.nodes['pc-1']).toEqual({ kind: 'linux', image: 'fnl/pc:3', privileged: false, 'cap-add': ['NET_ADMIN'], binds: ['pc-config/pc-1:/etc/fnl-pc'] })
+    expect(topo.nodes['pc-1']).toEqual({ kind: 'linux', image: 'fnl/pc:4', privileged: false, 'cap-add': ['NET_ADMIN'], binds: ['pc-config/pc-1:/etc/fnl-pc'] })
     expect(built.pcClabNames).toEqual(['pc-1'])
   })
 

@@ -193,6 +193,27 @@ crypto ikev2 profile PF                ! IKEv2：authentication local rsa-sig／
 - 実機と違い、秘密鍵と証明書も、設定（running-config・frr.conf）に持つ（`crypto key rsa …`・`crypto pki certificate …` の行。保存・スナップショットで残すため）。
 - 確認：`tools/experiments/router-ipsec-pki-test.sh`（28項目）。
 
+## IPv6（`fnl/frr:8`、2026-12-10〜）
+
+アドレス・RA・静的経路・OSPFv3・RIPng は FRR のまま（`ipv6 address`、`ipv6 nd …`、`ipv6 route`、`router ospf6`、`router ripng`）。IPv6 の転送は、トポロジの `sysctls` で起動時に有効にする。
+RIPng は、新しいラボから `ripngd` を有効にする（`ovs-helper` の既定の daemons）。古いラボは、daemons の `ripngd=no` を `yes` にして、ルーターを起動し直す。
+FRR に無い部分は、L3 スイッチと同じ書き方で、包み（`fnl-vtysh`）が足す。解釈と変換は共通の部品（`acl.py`・`dhcp.py`・`ipsec.py`）。
+
+| コマンド | 内容 |
+| --- | --- |
+| `ipv6 access-list 名前`（中で `permit｜deny ipv6｜icmp｜tcp｜udp 送信元 [ポート] 宛先 [ポート] [established｜ICMP の種類] [sequence N]`） | IPv6 の ACL。`(config-ipv6-acl)#`。FRR の経路用の `ipv6 access-list 名前 seq … permit …`（1 行）とは、語の数で見分ける |
+| `interface …` → `ipv6 traffic-filter 名前 in｜out` | ACL の適用（nftables の `table ip6 fnl_acl6`）。暗黙の拒否の前に、ND（nd-ns・nd-na）を通す |
+| `ipv6 dhcp pool 名前`（中で `address prefix`・`prefix-delegation pool`・`dns-server`・`domain-name`） | DHCPv6（Kea の `kea-dhcp6`）。`(config-dhcpv6)#` |
+| `ipv6 local pool 名前 X:X::/長さ 割り当ての長さ` | プレフィックス委任（IA_PD）で配るプレフィックスの元 |
+| `interface …` → `ipv6 dhcp server 名前`、`ipv6 dhcp relay destination X:X::X [インターフェース]` | DHCPv6 サーバー／リレー（`fnl-dhcp6-relay`） |
+| `interface tunnelN` → `tunnel source｜destination`（IPv6）、`tunnel mode gre ipv6` | GRE を IPv6 で運ぶ（`ip6gre`）。IPsec の保護（`tunnel protection`）・VTI は、IPv4 のトンネルだけ |
+| `show ipv6 access-list`、`show ipv6 dhcp binding｜pool`、`show ipv6 local pool` | 表示 |
+
+- `interface e1`・`int Ethernet 1`・`interface gi0/1` のような Cisco の書き方は、`interface eth1` に読み替える（FRR は、無い名前の `interface` も黙って作り、そこへの `ip address` はどこにも付かない）。
+  `show ip interface brief` は `show interface brief` に読み替える。
+- `show ip route`・`show ipv6 route` は、管理用の `eth0`（Docker が付ける既定経路・接続した経路）の行を隠す（カーネルの経路は変えない）。
+- 確認：`tools/experiments/router-ipv6-test.sh`（読み替え・RIPng・ACL・DHCPv6〔アドレス・委任・リレー〕・トンネルを含む）。
+
 ## 実機確認（2026-10-14、containerlab CLI）
 
 - `int eth1.10` / `ip add` で約1〜2秒後にeth1.10が作られ、トランク越しのVLAN間ルーティングが通る

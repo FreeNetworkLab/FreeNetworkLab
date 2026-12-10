@@ -17,8 +17,9 @@
 #   fnl/l2switch:15（2026-12-02〜）：syslogサーバーへの送信（logging host・trap・facility）
 #
 #   fnl/l2switch:16（2026-12-08〜）：プラグインの拡張点を追加（DHCPプールのモード dhcp-config、キーワードのヘルプ。L2スイッチの動きは変わらない）
+#   fnl/l2switch:17（2026-12-10〜）：ping に IPv6（ping ipv6 X、ping X）。L3 スイッチの IPv6 の土台（l3switch:14）
 #
-#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:16 .      ← リポジトリのルートで
+#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:17 .      ← リポジトリのルートで
 
 # mstpdはAlpineのパッケージに無いのでソースから作る。コンテナの中で動かすための改修はmstpd/fnl.patch
 FROM alpine:3.22 AS mstpd

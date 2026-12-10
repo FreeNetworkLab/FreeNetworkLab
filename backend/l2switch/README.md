@@ -282,6 +282,39 @@ Ciscoの書き方は翻訳して渡す。FRRの設定は`write memory`で`startu
 - `show running-config`では、FRRの`interface`の設定をswcliの`interface`の下に混ぜて出し、`network`はワイルドカード形式、`router ospf 1`で出す。FRRの`ip ospf passive`は、Ciscoの`passive-interface`ではなくFRRの書き方のまま出る。
 - 起動後、OSPFの隣接（Full）まで約40秒（hello 10秒・dead 40秒）。
 
+### IPv6（`fnl/l3switch:14`、`fnl/l2switch:17`、`fnl/pc:4`、2026-12-10〜）
+
+IPv4 の `ip routing` とは別に、`ipv6 unicast-routing` で IPv6 の転送を入れる（既定はオフ。オフの間は、SVI・ルーテッドポートから入る IPv6 の転送を nftables で止める）。
+コンテナの IPv6 の転送自体は、トポロジの `sysctls`（`net.ipv6.conf.all.forwarding=1`、画面が付ける）で起動時に有効にする。
+
+| コマンド | 内容 |
+| --- | --- |
+| `ipv6 unicast-routing` / `no …` | IPv6 の転送と FRR の IPv6 の機能を入れる／止める |
+| `ipv6 address X:X::X/長さ` | SVI（`interface vlan N`）・ルーテッドポート・`interface tunnel N` に付ける。複数付けられる |
+| `ipv6 address X:X::/長さ eui-64` | MAC から作った下位 64 ビットを付ける（長さは 64 以下。トンネルは MAC が無いので付かない） |
+| `ipv6 address fe80::1 link-local` | リンクローカルを付ける（1 つだけ。自動のリンクローカルも残る） |
+| `ipv6 enable` | 設定には残るが、動きは自動のリンクローカルと同じ |
+| `ipv6 route X:X::/長さ [IF] 次のホップ [IF] [距離]` | 静的経路。次のホップがリンクローカルなら、インターフェースが要る（`Vlan10` でも `vlan 10` でも） |
+| `ipv6 router ospf [1]` | OSPFv3（FRR の `router ospf6`）。`router-id` ほか |
+| `ipv6 router rip 名前` | RIPng（FRR の `router ripng`）。インターフェースの `ipv6 rip 名前 enable` が、FRR の `network <デバイス>` になる |
+| `interface …` → `ipv6 ospf 1 area 0` / `ipv6 ospf cost N` ほか | FRR の `ipv6 ospf6 …` に渡す |
+| `interface …` → `ipv6 nd …` | FRR の `ipv6 nd …` に渡す（`prefix`・`managed-config-flag`・`other-config-flag` など） |
+| `ipv6 nd ra suppress` / `no …` | RA（ルーター広告）を止める／戻す |
+| `ipv6 access-list 名前`、`ipv6 traffic-filter 名前 in｜out` | IPv6 の ACL（`acl.py` の `*6`。nftables の `table ip6 fnl_acl6`）。`permit｜deny ipv6｜icmp｜tcp｜udp 送信元 [ポート] 宛先 [ポート] [established｜ICMP の種類] [sequence N]`。アドレスは `any`・`host X`・`X:X::/長さ`。Cisco と同じく、暗黙の拒否の前に ND（nd-ns・nd-na）を通す |
+| `ipv6 dhcp pool 名前`、`ipv6 dhcp server 名前` | DHCPv6（Kea の `kea-dhcp6`）。プールの中で `address prefix X/長さ [lifetime …]`・`prefix-delegation pool 名前 [lifetime …]`・`dns-server`・`domain-name`。`address prefix` が無いプールは、DNS などの情報だけを渡す（ステートレス。サブネットはインターフェースのアドレスから）。RA の M・O フラグは自動では付けない |
+| `ipv6 local pool 名前 X:X::/長さ 割り当ての長さ` | プレフィックス委任（IA_PD）で配るプレフィックスの元。プールの `prefix-delegation pool` から使う。`show ipv6 local pool` |
+| `ipv6 dhcp relay destination X:X::X [インターフェース]` | DHCPv6 リレー（`fnl-dhcp6-relay`。RFC 8415 の Relay-Forward・Relay-Reply）。リンクローカル・マルチキャストの宛先は、インターフェースが要る |
+| `show ipv6 route [...]`、`show ipv6 ospf [neighbor｜interface｜database]`、`show ipv6 rip`、`show ipv6 interface [brief｜名前]`、`show ipv6 neighbors`、`show ipv6 access-list`、`show ipv6 dhcp binding｜pool`、`show ipv6 local pool` | 経路・OSPFv3・RIPng は vtysh の出力。それ以外は Cisco の見た目。経路表は、管理用の `eth0` の行を隠す |
+| `ping ipv6 X`、`ping X`、`traceroute ipv6 X`、`traceroute X`（IPv6 のアドレス） | ping・traceroute（IPv4 の `traceroute` も、ここで足した） |
+
+- Cisco と同じく、`ipv6 unicast-routing` の間、グローバルアドレスのあるインターフェースは RA を出す（PC は SLAAC でアドレスと既定経路をもらえる）。FRR の既定は出さないので、こちらが `no ipv6 nd suppress-ra` を自動で付ける。この行は設定（running-config）には出さない。
+- アドレスは swcli の設定に持ち、エージェントが 1 秒ごとにカーネルへそろえる。自動のリンクローカルは消さない（ブリッジの MAC が変わっても、カーネルは作り直さないため）。こちらが付けたリンクローカルだけを消す。
+- `show running-config` では、`router ospf6` を `ipv6 router ospf 1`、`ipv6 ospf6 area 0.0.0.0` を `ipv6 ospf 1 area 0`、`router ripng` を `ipv6 router rip 名前` で出す。
+- PC（`fnl/pc:4`）は、`dhcp6 [-s] [-p] ポート` で DHCPv6 のアドレス（`-s` は DNS などの情報だけ、`-p` はプレフィックスの委任も要求。もらった値は画面に出す）をもらえる。BusyBox の `udhcpc6` を使う。
+- トンネル：`tunnel source｜destination` に IPv6 を書き、`tunnel mode gre ipv6` で、GRE を IPv6 で運ぶ（`ip6gre`）。IPsec の保護・VTI は IPv4 のトンネルだけ。ホストのカーネルに `ip6_gre` が要る。
+- 未対応：DHCPv6 の prefix delegation のクライアント側（ルーターが上流から委任をもらう `ipv6 dhcp client pd`）、`ipv6 dhcp relay` の `source-interface`、IPv6 の ACL の `log`・時間指定。
+- 確認：`tools/experiments/l3-ipv6-test.sh`（63 項目。アドレス・RA・静的経路〔リンクローカル含む〕・転送の停止・OSPFv3・RIPng・DHCPv6〔アドレス・委任・リレー〕・ACL・トンネル〔IPv4 の上・IPv6 の上〕・再起動）。
+
 ### 段階3：BGP・RIP（`fnl/l3switch:3`）
 
 段階2と同じパススルー。Ciscoの書き方の翻訳を足した。

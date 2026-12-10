@@ -1,0 +1,12 @@
+#!/bin/sh
+# DHCPv6 でアドレス（と DNS）をもらう（2026-12-10〜）。使い方: dhcp6 [-s] ポート    例: dhcp6 eth1
+#   -s：ステートレス（アドレスは SLAAC で付け、DNS などの情報だけを DHCPv6 でもらう。RA の O フラグの時）
+# RA の M フラグ（ipv6 nd managed-config-flag）のネットワークでは、アドレスも DHCPv6 でもらう。
+stateless=
+pd=
+while [ "${1#-}" != "$1" ]; do
+  case "$1" in -s) stateless=-l ;; -p) pd=-d ;; esac
+  shift
+done
+IF=${1:-eth1}
+exec udhcpc6 -i "$IF" -n -q -t 3 -T 2 $stateless $pd -s /usr/share/udhcpc/udhcpc6.script

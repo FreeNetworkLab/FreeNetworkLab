@@ -247,25 +247,64 @@ def iface_sort_key(name):
     return [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', name)]
 
 
-IFACE_ALIAS = re.compile(r'(?:e|et|eth|ethernet|ge|gi|gig|gigabitethernet|fa|fastethernet)\s*(?:\d+/)*(\d+)((?:\.\d+)?)', re.I)
+# Ethernet の省略形（e1・et1・eth1・ethernet1）だけを eth に直す。gi・fa・ge のような
+# 別のインターフェースの種類は、このルーターには無いので受け付けない（2026-12-11）
+IFACE_ALIAS = re.compile(r'(?:e|et|eth|ethernet)\s*(\d+)((?:\.\d+)?)', re.I)
+TUNNEL_NAME = re.compile(r'(?:tunnel|tun)\s*\d+', re.I)
+
+
+def split_interface_line(line):
+    """`interface X`・`int X`・`no interface X` を (前置き, X) に分ける。interface コマンドでなければ None"""
+    m = re.match(r'^(\s*(?:no\s+)?int\w*\s+)(\S.*?)\s*$', line, re.I)
+    if not m or not m.group(1).strip().lower().replace('no', '', 1).strip().startswith('int'):
+        return None
+    return m.group(1), m.group(2)
+
+
+def resolve_iface_name(name, exists):
+    """interface に使える正規化名を返す。使えない名前なら None。
+    受け付けるもの：実在するデバイス（eth0・eth1 …）、その VLAN サブインターフェース（ethN.M、親の eth が実在）、
+    Cisco 風の別名（e1・gi0/1・fa1 … → ethN。対応する eth が実在するときだけ）、Tunnel（tunnelN／tun N。デバイスは後から作るので名前の形だけで許す）。
+    exists(名前)：その名前のデバイスが /sys/class/net にあるか"""
+    if exists(name):
+        return name   # eth0・eth1・eth1.10 など、すでにあるもの
+    if TUNNEL_NAME.fullmatch(name):
+        return name   # tunnel は作る前はまだ無いので、名前の形だけで許す（名前は変えずに通す）
+    s = re.fullmatch(r'(eth\d+)\.\d+', name)
+    if s and exists(s.group(1)):
+        return name   # eth のサブインターフェース（親の eth が実在）
+    a = IFACE_ALIAS.fullmatch(name)
+    if a and int(a.group(1)) >= 1:
+        cand = f'eth{int(a.group(1))}{a.group(2)}'
+        if exists(cand.split('.')[0]):
+            return cand   # Cisco 風の別名 → ethN[.M]
+    return None
 
 
 def alias_interface_line(line, exists):
     """`interface e1`・`int Ethernet 1`・`interface gi0/1` のように、Linux の名前（eth1）ではない書き方を、eth1 に直した行にする。
-    直す必要が無ければ None。exists(名前)：その名前のインターフェースがあるか（あるものは直さない。eth1 は eth1 のまま）"""
-    m = re.match(r'^(\s*(?:no\s+)?int\w*\s+)(.+?)\s*$', line, re.I)
-    if not m or not m.group(1).strip().lower().replace('no', '', 1).strip().startswith('int'):
+    直す必要が無ければ None（無効な名前を弾くのは interface_reject の役目）"""
+    got = split_interface_line(line)
+    if not got:
         return None
-    name = m.group(2)
-    if exists(name):
+    prefix, name = got
+    canon = resolve_iface_name(name, exists)
+    if canon is None or canon == name:
         return None
-    a = IFACE_ALIAS.fullmatch(name)
-    if not a or int(a.group(1)) < 1:
+    return prefix + canon
+
+
+def interface_reject(line, exists):
+    """interface コマンドで、実在しない名前（t1・s1・ppp0 など）なら、エラー文を返す。
+    使える名前（eth・そのサブインターフェース・Cisco 風の別名・tunnel）や、interface 以外の行なら None。
+    FRR は無い名前の interface も黙って作ってしまうので、その前にここで弾く"""
+    got = split_interface_line(line)
+    if not got:
         return None
-    new = f'eth{int(a.group(1))}{a.group(2)}'
-    if not exists(new.split('.')[0]) or new == name:
-        return None
-    return m.group(1) + new
+    name = got[1]
+    if resolve_iface_name(name, exists) is None:
+        return f'% No such interface: {name}'
+    return None
 
 
 def alias_line(line, exists):

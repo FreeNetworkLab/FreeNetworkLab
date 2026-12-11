@@ -12,9 +12,11 @@
 #                           画面の幅で折り返す長い行で、いまの行を取り違える不具合を直す。端末の幅の変更も追う
 #   fnl/frr:8（2026-12-10）：IPv6 の ACL（ipv6 access-list・ipv6 traffic-filter）、DHCPv6（ipv6 dhcp pool・server・relay、プレフィックス委任。Kea の kea-dhcp6 と fnl-dhcp6-relay）、
 #                           IPv6 のトランスポートのトンネル（ip6gre）。interface e1 → eth1 の読み替え、show ip interface brief、管理用 eth0 の経路を show ip route に出さない
+#   fnl/frr:9（2026-12-11）：interface の名前を、実在するもの（eth・そのサブインターフェース・Cisco 風の別名・tunnel）だけに絞る。
+#                           t1・s1・ppp0 など実在しない名前は弾く（FRR は無い名前の interface も黙って作ってしまうため）
 #   bypass-lan は外してある（同じセグメントの相手との通信が暗号化されなくなるため。docs/ipsec-spike.md）
 #
-#   docker build -f backend/frr-router/Dockerfile -t fnl/frr:8 .      ← リポジトリのルートで
+#   docker build -f backend/frr-router/Dockerfile -t fnl/frr:9 .      ← リポジトリのルートで
 FROM quay.io/frrouting/frr:10.2.1
 RUN apk add --no-cache lldpd nftables conntrack-tools dnsmasq strongswan kea-dhcp6 \
  && printf 'bypass-lan {\n  load = no\n}\n' > /etc/strongswan.d/charon/bypass-lan.conf

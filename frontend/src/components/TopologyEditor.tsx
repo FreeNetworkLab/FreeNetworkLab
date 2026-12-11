@@ -1454,8 +1454,9 @@ function TopologyEditorInner() {
         // ホームの🖥ボタンから来た場合、読み込み完了後にそのノードのコンソールを自動で開く
         if (autoOpenConsoleNode && state.nodeStates[autoOpenConsoleNode] === 'running') {
           const targetNode = nodes.find((n) => n.id === autoOpenConsoleNode)
-          const kind = (targetNode?.data as Partial<TopoNodeData> | undefined)?.kind
-          openConsole(targetLabName, autoOpenConsoleNode, consoleAutoCommand(kind))
+          const targetData = targetNode?.data as Partial<TopoNodeData> | undefined
+          const kind = targetData?.kind
+          openConsole(targetLabName, autoOpenConsoleNode, consoleAutoCommand(kind), targetData?.image)
           setConsolePanelDocked(true)
         }
       })
@@ -1747,8 +1748,9 @@ function TopologyEditorInner() {
     (nodeId: string) => {
       if (!savedLabName || !isNodeRunning(nodeId)) return
       // ルーターはCMLのように最初からvtyshを開いた状態にしておく
-      const kind = (nodes.find((n) => n.id === nodeId)?.data as Partial<TopoNodeData> | undefined)?.kind
-      openConsole(savedLabName, nodeId, consoleAutoCommand(kind))
+      const nodeData = nodes.find((n) => n.id === nodeId)?.data as Partial<TopoNodeData> | undefined
+      const kind = nodeData?.kind
+      openConsole(savedLabName, nodeId, consoleAutoCommand(kind), nodeData?.image)
       setConsolePanelDocked(true)
       setContextMenu(null)
     },

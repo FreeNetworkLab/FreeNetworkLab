@@ -117,10 +117,17 @@ def run_commands(args):
     for c in cmds:
         kind = rtext.classify(ctx, c.strip())
         out = None
+        exists = lambda n: os.path.exists(f'/sys/class/net/{n}')
         if kind is None:
             if ctx['mode'] in ('dhcp', 'dhcp6', 'acl6'):
                 ctx = {'mode': 'config', 'iface': None, 'pool': None}   # プールのモードを抜けて、本物へ（Cisco と同じ）
-            fixed = rtext.alias_line(c, lambda n: os.path.exists(f'/sys/class/net/{n}'))   # interface e1 → interface eth1
+            rej = rtext.interface_reject(c, exists)
+            if rej is not None:
+                # interface t1 など、実在しない名前：FRR が黙って作ってしまうので、本物に渡さずエラーにする
+                changed = True
+                plan.append(('reject', c, dict(ctx), rej))
+                continue
+            fixed = rtext.alias_line(c, exists)   # interface e1 → interface eth1
             if fixed is not None:
                 c = fixed
                 changed = True

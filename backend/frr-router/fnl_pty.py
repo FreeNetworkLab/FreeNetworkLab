@@ -401,7 +401,16 @@ class Proxy:
                 # プールのモードで、本物のコマンド：プールを抜けて、本物へ（Cisco と同じ）
                 self.left_own = [self.own, b'']
                 self.own = None
-            fixed = rtext.alias_line(line, lambda n: os.path.exists(f'/sys/class/net/{n}'))
+            exists = lambda n: os.path.exists(f'/sys/class/net/{n}')
+            rej = rtext.interface_reject(line, exists)
+            if rej is not None:
+                # interface t1 など、実在しない名前：FRR が黙って作ってしまう前に、行を消してエラーを出す
+                self.submitted = None
+                self.swallow = {'out': rej, 'buf': b''}
+                self._arm()
+                self._to_real(b'\x05\x15' + b)
+                return
+            fixed = rtext.alias_line(line, exists)
             if fixed is not None:
                 # interface e1 → interface eth1（FRR は、無い名前の interface も黙って作り、そこへ打った ip address は、どこにも付かない）
                 self.submitted = line = fixed

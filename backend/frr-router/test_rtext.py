@@ -220,8 +220,9 @@ class AliasInterfaceTest(unittest.TestCase):
 
     def test_aliases_are_turned_into_linux_names(self):
         ex = self.have('eth1', 'eth2', 'lo')
-        for line, want in (('interface e1', 'interface eth1'), ('int Ethernet 1', 'int eth1'), ('interface gi0/2', 'interface eth2'),
-                           ('  interface Fa1', '  interface eth1'), ('interface e1.10', 'interface eth1.10'), ('no interface e2', 'no interface eth2'),
+        # Ethernet の省略形（e・et・eth・ethernet）だけを eth に直す
+        for line, want in (('interface e1', 'interface eth1'), ('int Ethernet 1', 'int eth1'), ('interface et2', 'interface eth2'),
+                           ('interface e1.10', 'interface eth1.10'), ('no interface e2', 'no interface eth2'),
                            ('interface ethernet2', 'interface eth2')):
             self.assertEqual(rtext.alias_interface_line(line, ex), want, line)
 
@@ -237,6 +238,19 @@ class AliasInterfaceTest(unittest.TestCase):
             self.assertEqual(rtext.alias_line(line, ex).strip(), 'show interface brief', line)
         self.assertIsNone(rtext.alias_line('show ip route', ex))
         self.assertEqual(rtext.alias_line('interface e1', ex), 'interface eth1')
+
+    def test_unknown_interface_names_are_rejected(self):
+        # FRR は無い名前の interface も黙って作るので、実在しない名前は弾く（t1・s1・ppp0 など）
+        ex = self.have('eth0', 'eth1', 'eth2', 'lo', 'tunnel0')
+        # 実在しない名前・このルーターに無い種類（gi・fa・ge）は弾く
+        for line in ('int t1', 'int s1', 'int a1', 'interface ppp0', 'interface e9', 'interface eth5', 'no interface t1',
+                     'interface gi0/1', 'interface gig1', 'interface fa1', 'interface ge1'):
+            self.assertIsNotNone(rtext.interface_reject(line, ex), line)
+        # Ethernet の省略形・そのサブインターフェース・tunnel・interface 以外の行は弾かない
+        for line in ('interface eth1', 'int e1', 'int et2', 'int e1.10', 'interface eth1.10',
+                     'interface tunnel0', 'int tunnel 1', 'no interface tunnel0',
+                     'ip address 10.0.0.1/24', 'router ospf'):
+            self.assertIsNone(rtext.interface_reject(line, ex), line)
 
 
 class TestIpv6Router(unittest.TestCase):

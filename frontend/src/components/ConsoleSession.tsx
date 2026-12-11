@@ -35,6 +35,8 @@ function fitTerminal(term: Terminal, fitAddon: FitAddon) {
 interface Props {
   labName: string
   nodeName: string
+  // このノードが動いているイメージのタグ（例: fnl/frr:8）。接続時の案内に出す（2026-12-11追加）
+  image?: string
   // タブが非表示の間もソケット接続自体は維持したいので、コンポーネントはアンマウントせず
   // CSSで隠すだけにする。visibleが立った瞬間にxterm.jsへ再fitさせる必要があるため props で渡す。
   visible: boolean
@@ -45,7 +47,7 @@ interface Props {
   autoCommand?: string
 }
 
-export default function ConsoleSession({ labName, nodeName, visible, autoCommand }: Props) {
+export default function ConsoleSession({ labName, nodeName, image, visible, autoCommand }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
@@ -96,7 +98,7 @@ export default function ConsoleSession({ labName, nodeName, visible, autoCommand
           const msg = JSON.parse(event.data)
           if (msg.type === 'ready') {
             setStatus('connected')
-            term.writeln(`[connected to ${labName}/${nodeName}]`)
+            term.writeln(`[connected to ${labName}/${nodeName}${image ? ` (image: ${image})` : ''}]`)
             // 接続するまでの間に画面の大きさが変わっていても、サーバー側の端末をいまの大きさに合わせる
             socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
           } else if (msg.type === 'output') {
@@ -153,7 +155,7 @@ export default function ConsoleSession({ labName, nodeName, visible, autoCommand
         setStatusMessage(e instanceof ApiError || e instanceof Error ? e.message : '接続に失敗しました')
       }
     })()
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- labName/nodeName/autoCommandはこのセッションの生存期間中不変
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- labName/nodeName/image/autoCommandはこのセッションの生存期間中不変
   }, [])
 
   // マウント時に一度だけ、xterm.js初期化→自動接続まで行う（手入力は不要にする＝ワンタッチ化）

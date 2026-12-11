@@ -11,12 +11,16 @@ export interface ConsoleSessionInfo {
   // シェルに接続した直後に自動で流し込むコマンド（例: ルーターはvtyshを自動起動）。
   // 末尾の改行は付けずに渡す（ConsoleSession.tsx側でEnter相当を追加する）
   autoCommand?: string
+  // このノードが実際に動いているイメージのタグ（例: fnl/frr:8）。接続時の案内に出し、
+  // どのイメージ版で動いているか一目で分かるようにする（2026-12-11追加）。
+  // トポロジのYAMLから読んだ実際の値なので、古いラボでは古いタグが出る
+  image?: string
 }
 
 interface ConsoleState {
   sessions: ConsoleSessionInfo[]
   activeId: string | null
-  openConsole: (labName: string, nodeName: string, autoCommand?: string) => void
+  openConsole: (labName: string, nodeName: string, autoCommand?: string, image?: string) => void
   closeConsole: (id: string) => void
   setActive: (id: string) => void
   // 別のラボをエディタで開いた時に、前のラボのコンソールタブが残り続けないようにする
@@ -31,11 +35,11 @@ function sessionId(labName: string, nodeName: string) {
 export const useConsoleStore = create<ConsoleState>()((set, get) => ({
   sessions: [],
   activeId: null,
-  openConsole: (labName, nodeName, autoCommand) => {
+  openConsole: (labName, nodeName, autoCommand, image) => {
     const id = sessionId(labName, nodeName)
     const exists = get().sessions.some((s) => s.id === id)
     set((s) => ({
-      sessions: exists ? s.sessions : [...s.sessions, { id, labName, nodeName, autoCommand }],
+      sessions: exists ? s.sessions : [...s.sessions, { id, labName, nodeName, autoCommand, image }],
       activeId: id,
     }))
   },

@@ -76,6 +76,7 @@ export default function ConsolePane() {
             key={s.id}
             labName={s.labName}
             nodeName={s.nodeName}
+            image={s.image}
             visible={s.id === activeId}
             autoCommand={s.autoCommand}
           />

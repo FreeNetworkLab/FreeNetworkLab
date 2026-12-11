@@ -157,6 +157,36 @@ describe('buildNodeSyncCommands', () => {
     expect(cmds.get('l2-switch-1')).toBe("sh -c 'mkdir -p /run/fnl-switch; : > /run/fnl-switch/unplugged'")
   })
 
+  it('PCのIPv6：アドレスとゲートウェイを ip -6 で入れる（IPv4と同じ扱い）', () => {
+    const e = [edge('l2-switch-1', 'eth2', 'pc-1', 'eth1', { targetAddress6: '2001:db8::10/64', targetGateway6: '2001:db8::1' })]
+    const cmds = buildNodeSyncCommands(buildTopologyContent(nodes, e, 'lab1'))
+    expect(cmds.get('pc-1')).toBe(
+      "sh -c 'set -e; while ip route del default 2>/dev/null; do :; done; while ip -6 route del default 2>/dev/null; do :; done; " +
+        'ip link set eth1 up; ip -f inet addr flush dev eth1; ip -6 addr flush dev eth1 scope global; ip -6 addr add 2001:db8::10/64 dev eth1; ' +
+        "ip -6 route add default via 2001:db8::1'",
+    )
+  })
+
+  it('PCのIPv6：アドレスだけ（ゲートウェイ無し）なら ip -6 route は入れない＝SLAACを壊さない', () => {
+    const e = [edge('l2-switch-1', 'eth2', 'pc-1', 'eth1', { targetAddress6: '2001:db8::10/64' })]
+    const cmd = buildNodeSyncCommands(buildTopologyContent(nodes, e, 'lab1')).get('pc-1')!
+    expect(cmd).toContain('ip -6 addr add 2001:db8::10/64 dev eth1')
+    expect(cmd).not.toContain('ip -6 route del default')
+    expect(cmd).not.toContain('ip -6 route add default')
+  })
+
+  it('IPv6を一切設定しなければ ip -6 を一切触らない', () => {
+    expect(buildNodeSyncCommands(buildTopologyContent(nodes, edges, 'lab1')).get('pc-1')).not.toContain('ip -6')
+  })
+
+  it('形式の違うIPv6・ゲートウェイはコマンドに埋め込まない（シェルに渡るため）', () => {
+    const cmds = buildNodeSyncCommands(
+      buildTopologyContent(nodes, [edge('l2-switch-1', 'eth2', 'pc-1', 'eth1', { targetAddress6: "2001:db8::1/64'; reboot; '", targetGateway6: '$(id)' })], 'l'),
+    )
+    expect(cmds.get('pc-1')).not.toMatch(/reboot|\$\(id\)/)
+    expect(cmds.get('pc-1')).not.toContain('ip -6 addr add')
+  })
+
   it('ルーターの古いアドレス設定は流さない（vtyshの設定と競合するため）', () => {
     const cmds = buildNodeSyncCommands(
       buildTopologyContent(nodes, [edge('router-1', 'eth1', 'pc-1', 'eth1', { sourceAddress: '10.0.0.1/24', sourceGateway: '10.0.0.254' })], 'l'),
@@ -193,7 +223,16 @@ describe('buildNodeSyncCommands', () => {
 describe('保存→読み込みの往復', () => {
   it('YAMLとannotationsから、ノード・座標・I/F・アドレス・リンクの品質が戻る', () => {
     const condition = { rateKbit: 1_000, delayMs: 30, down: true }
-    const e = [edges[0], edge('l2-switch-1', 'eth2', 'pc-1', 'eth1', { targetAddress: '10.0.0.10/24', targetGateway: '10.0.0.1', condition })]
+    const e = [
+      edges[0],
+      edge('l2-switch-1', 'eth2', 'pc-1', 'eth1', {
+        targetAddress: '10.0.0.10/24',
+        targetGateway: '10.0.0.1',
+        targetAddress6: '2001:db8::10/64',
+        targetGateway6: '2001:db8::1',
+        condition,
+      }),
+    ]
     const built = buildTopologyContent(nodes, e, 'lab1')
     const yaml = topologyToYaml(built.topologyContent)
     expect(yaml).not.toContain('&ref_') // cap-addの配列を共有してもYAMLアンカーにしない
@@ -206,7 +245,15 @@ describe('保存→読み込みの往復', () => {
       ['pc-1', 'pc', { x: 400, y: 20 }],
     ])
     const back = restored.edges.find((x) => x.target === 'pc-1')!.data as EdgeIfaceData
-    expect(back).toMatchObject({ sourceIface: 'eth2', targetIface: 'eth1', targetAddress: '10.0.0.10/24', targetGateway: '10.0.0.1', condition })
+    expect(back).toMatchObject({
+      sourceIface: 'eth2',
+      targetIface: 'eth1',
+      targetAddress: '10.0.0.10/24',
+      targetGateway: '10.0.0.1',
+      targetAddress6: '2001:db8::10/64',
+      targetGateway6: '2001:db8::1',
+      condition,
+    })
 
     // 読み込んだものをもう一度保存しても同じ内容になる
     expect(topologyToYaml(buildTopologyContent(restored.nodes, restored.edges, 'lab1').topologyContent)).toBe(yaml)

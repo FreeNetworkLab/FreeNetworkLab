@@ -17,6 +17,9 @@ interface PortAnnotation {
   address?: string
   // デフォルトゲートウェイ（2026-10-07追加）
   gateway?: string
+  // IPv6のアドレス・デフォルトゲートウェイ（2026-12-10追加）
+  address6?: string
+  gateway6?: string
   // router on a stick用のVLANサブインターフェース一覧（2026-10-07追加）
   subInterfaces?: unknown
   // リンクの品質・ケーブルの抜き差し（2026-10-14追加）。リンクのsource側のポートに入れる
@@ -153,6 +156,10 @@ export function applyPortAnnotations(edges: Edge[], annotationsText: string): Ed
         targetAddress: targetAnnotation?.address,
         sourceGateway: sourceAnnotation?.gateway,
         targetGateway: targetAnnotation?.gateway,
+        sourceAddress6: sourceAnnotation?.address6,
+        targetAddress6: targetAnnotation?.address6,
+        sourceGateway6: sourceAnnotation?.gateway6,
+        targetGateway6: targetAnnotation?.gateway6,
         sourceSubInterfaces: sourceAnnotation?.subInterfaces,
         targetSubInterfaces: targetAnnotation?.subInterfaces,
         condition: normalizeCondition(sourceAnnotation?.link ?? targetAnnotation?.link),

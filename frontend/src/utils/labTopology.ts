@@ -29,6 +29,12 @@ export interface EdgeIfaceData {
   // 自動的に外部に飛んでしまう」指摘対応。設計メモ（非公開）参照）
   sourceGateway?: string
   targetGateway?: string
+  // PC側だけ意味がある。IPv6（2026-12-10追加）。IPv4と同じく、deploy後にexecで`ip -6 addr add`・
+  // `ip -6 route add default via`する。"2001:db8::1/64"形式のCIDRと、プレフィックス無しのゲートウェイ
+  sourceAddress6?: string
+  targetAddress6?: string
+  sourceGateway6?: string
+  targetGateway6?: string
   // リンクの品質・ケーブルの抜き差し（2026-10-14追加、utils/linkCondition.ts）
   condition?: LinkCondition
   [key: string]: unknown
@@ -99,6 +105,9 @@ export interface PortAnnotation {
   address?: string
   // デフォルトゲートウェイ（2026-10-07追加）
   gateway?: string
+  // IPv6のアドレス・デフォルトゲートウェイ（2026-12-10追加。IPv4と同じ扱い）
+  address6?: string
+  gateway6?: string
   // リンクの品質・ケーブルの抜き差し（2026-10-14追加）。リンクのsource側のポートにだけ入れる
   link?: LinkCondition
 }
@@ -158,6 +167,8 @@ export function buildTopologyContent(
   // ノードごとに設定されたデフォルトゲートウェイ。削除後、該当ノードだけ
   // `ip route add default via <gateway>`で明示的に設定し直す
   gatewayByNode: Map<string, string>
+  // IPv6のデフォルトゲートウェイ（2026-12-10追加。IPv4と同じ扱い）
+  gateway6ByNode: Map<string, string>
   // deployより前にensureFrrConfig()を呼ぶ対象の全ルーターのclabName（2026-10-07追加）
   routerClabNames: string[]
   // deployより前にensureSwitchConfig()を呼ぶ対象の全L2スイッチのclabName（2026-10-14追加）
@@ -256,6 +267,7 @@ export function buildTopologyContent(
 
   const addressTasks: AddressTask[] = []
   const gatewayByNode = new Map<string, string>()
+  const gateway6ByNode = new Map<string, string>()
   const portAnnotations: Record<string, PortAnnotation> = {}
   const netemByNode = new Map<string, Record<string, NetemParams>>()
   const unpluggedByNode = new Map<string, string[]>()
@@ -299,18 +311,25 @@ export function buildTopologyContent(
     // デフォルトゲートウェイ（2026-10-07追加）。プレーンなアドレス設定の時だけ意味がある
     if (!sourceIsSwitch && !sourceIsRouter && iface.sourceGateway) gatewayByNode.set(sourceName, iface.sourceGateway)
     if (!targetIsSwitch && !targetIsRouter && iface.targetGateway) gatewayByNode.set(targetName, iface.targetGateway)
+    // IPv6 も同じ（PCのみ。2026-12-10追加）
+    if (!sourceIsSwitch && !sourceIsRouter && iface.sourceGateway6) gateway6ByNode.set(sourceName, iface.sourceGateway6)
+    if (!targetIsSwitch && !targetIsRouter && iface.targetGateway6) gateway6ByNode.set(targetName, iface.targetGateway6)
 
     const condition = normalizeCondition(iface.condition)
     portAnnotations[`${sourceName}:${sourcePort}`] = {
       iface: iface.sourceIface,
       address: iface.sourceAddress,
       gateway: iface.sourceGateway,
+      address6: iface.sourceAddress6,
+      gateway6: iface.sourceGateway6,
       ...(condition ? { link: condition } : {}),
     }
     portAnnotations[`${targetName}:${targetPort}`] = {
       iface: iface.targetIface,
       address: iface.targetAddress,
       gateway: iface.targetGateway,
+      address6: iface.targetAddress6,
+      gateway6: iface.targetGateway6,
     }
 
     for (const [a, b] of [
@@ -343,6 +362,7 @@ export function buildTopologyContent(
     addressTasks,
     linuxNodeNames,
     gatewayByNode,
+    gateway6ByNode,
     routerClabNames,
     switchClabNames: deviceNodes
       .filter((n) => isSwitchKind((n.data as Partial<TopoNodeData>).kind))
@@ -410,21 +430,39 @@ export function topologyToYaml(content: TopologyContent): string {
 const IFACE_PATTERN = /^eth[0-9]+$/
 const CIDR_PATTERN = /^[0-9]{1,3}(\.[0-9]{1,3}){3}\/[0-9]{1,2}$/
 const IPV4_PATTERN = /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/
+// IPv6（2026-12-10）。シェルに渡すので、16進・コロン・スラッシュ・数字だけを許す（コロンを必ず含む）。
+// 厳密なIPv6検証ではないが、安全（メタ文字が入らない）。入力欄側（parseIpv6Cidr）でも同じ形で弾く
+const CIDR6_PATTERN = /^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*\/[0-9]{1,3}$/
+const IPV6_PATTERN = /^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$/
 
 // PC：リンクのI/Fのアドレスを入れ直し、デフォルトルートを設定し直す。
 // containerlabがeth0に付けるデフォルトルート（mgmt経由で本物の外部に出てしまう、2026-10-07）も
 // ここで消える。PCのイメージ（alpine）のipはbusybox版なので`-f inet`で書く
 // ケーブルを抜いたリンクのI/F（unplugged）はdownにし、それ以外は上げる（PCにはshutdownの設定が無いので、
 // 常に上げてよい）
-function buildPcSyncCommand(ifaces: { iface: string; address?: string }[], gateway?: string, unplugged: string[] = []): string {
+// IPv6（2026-12-10追加）：IPv4と同じく、アドレスがあるI/Fだけ `ip -6 addr flush ... scope global`（自動の
+// リンクローカルは残す）してから `ip -6 addr add` する。IPv6を一切設定していない時は何も触らないので、
+// SLAAC（ルーターのRAによる自動設定）はそのまま効く。ゲートウェイを設定した時だけ、IPv6のデフォルト経路を入れ直す
+function buildPcSyncCommand(
+  ifaces: { iface: string; address?: string; address6?: string }[],
+  gateway?: string,
+  unplugged: string[] = [],
+  gateway6?: string,
+): string {
   const lines = ['set -e', 'while ip route del default 2>/dev/null; do :; done']
-  for (const { iface, address } of ifaces) {
+  if (gateway6 && IPV6_PATTERN.test(gateway6)) lines.push('while ip -6 route del default 2>/dev/null; do :; done')
+  for (const { iface, address, address6 } of ifaces) {
     if (!IFACE_PATTERN.test(iface)) continue
     lines.push(`ip link set ${iface} ${unplugged.includes(iface) ? 'down' : 'up'}`)
     lines.push(`ip -f inet addr flush dev ${iface}`)
     if (address && CIDR_PATTERN.test(address)) lines.push(`ip addr add ${address} dev ${iface}`)
+    if (address6 && CIDR6_PATTERN.test(address6)) {
+      lines.push(`ip -6 addr flush dev ${iface} scope global`)
+      lines.push(`ip -6 addr add ${address6} dev ${iface}`)
+    }
   }
   if (gateway && IPV4_PATTERN.test(gateway)) lines.push(`ip route add default via ${gateway}`)
+  if (gateway6 && IPV6_PATTERN.test(gateway6)) lines.push(`ip -6 route add default via ${gateway6}`)
   return `sh -c '${lines.join('; ')}'`
 }
 
@@ -465,8 +503,8 @@ export function buildNodeSyncCommands(built: ReturnType<typeof buildTopologyCont
     if (routers.has(name)) continue
     const ifaces = Object.entries(built.portAnnotations)
       .filter(([key]) => key.startsWith(`${name}:`))
-      .map(([, port]) => ({ iface: port.iface, address: port.address }))
-    commands.set(name, buildPcSyncCommand(ifaces, built.gatewayByNode.get(name), built.unpluggedByNode.get(name)))
+      .map(([, port]) => ({ iface: port.iface, address: port.address, address6: port.address6 }))
+    commands.set(name, buildPcSyncCommand(ifaces, built.gatewayByNode.get(name), built.unpluggedByNode.get(name), built.gateway6ByNode.get(name)))
   }
   return commands
 }

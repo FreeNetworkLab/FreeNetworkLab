@@ -122,6 +122,38 @@ function parseIpv4Gateway(value: string): { gateway?: string; error?: string } {
   return { gateway: trimmed }
 }
 
+// IPv6アドレス（CIDR）入力欄の検証（2026-12-10追加。IPv4と同じ使い勝手。空文字は「未設定」）。
+// シェルに渡すコマンドに埋め込むので、16進・コロン・スラッシュだけを許す（labTopology.ts側でも同じ形で弾く）
+function parseIpv6Cidr(value: string): { address?: string; error?: string } {
+  const trimmed = value.trim()
+  if (trimmed === '') return {}
+  const m = /^([0-9A-Fa-f:]*:[0-9A-Fa-f:]*)\/(\d{1,3})$/.exec(trimmed)
+  if (!m || Number(m[2]) > 128 || !isValidIpv6(m[1])) {
+    return { error: 'IPv6アドレスは「2001:db8::1/64」の形式で指定してください' }
+  }
+  return { address: trimmed }
+}
+
+// IPv6のデフォルトゲートウェイ（プレフィックス無し）の検証
+function parseIpv6Gateway(value: string): { gateway?: string; error?: string } {
+  const trimmed = value.trim()
+  if (trimmed === '') return {}
+  if (!/^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$/.test(trimmed) || !isValidIpv6(trimmed)) {
+    return { error: 'ゲートウェイは「2001:db8::254」のようなIPv6アドレスで指定してください' }
+  }
+  return { gateway: trimmed }
+}
+
+// IPv6アドレスの形をおおまかに確かめる（`::`は1回まで、各グループは最大4桁、グループ数が合う）。
+// 厳密なRFC検証ではないが、打ち間違いを拾うには十分
+function isValidIpv6(addr: string): boolean {
+  if ((addr.match(/::/g) ?? []).length > 1) return false
+  const hasDouble = addr.includes('::')
+  const groups = addr.split(':').filter((g) => g !== '')
+  if (groups.some((g) => !/^[0-9A-Fa-f]{1,4}$/.test(g))) return false
+  return hasDouble ? groups.length <= 7 : groups.length === 8
+}
+
 function makeNodeData(kind: PaletteNodeKind, shortLabel: string): TopoNodeData {
   const config = PALETTE_NODE_CONFIGS[kind]
   return { kind, clabKind: config.clabKind, image: config.image, shortLabel }
@@ -291,6 +323,11 @@ function TopologyEditorInner() {
   // プレーンなアドレス設定の時だけ表示するデフォルトゲートウェイの入力欄（2026-10-07追加）
   const [pendingSourceGateway, setPendingSourceGateway] = useState('')
   const [pendingTargetGateway, setPendingTargetGateway] = useState('')
+  // IPv6のアドレス・ゲートウェイの入力欄（2026-12-10追加。IPv4と同じ扱い）
+  const [pendingSourceAddress6, setPendingSourceAddress6] = useState('')
+  const [pendingTargetAddress6, setPendingTargetAddress6] = useState('')
+  const [pendingSourceGateway6, setPendingSourceGateway6] = useState('')
+  const [pendingTargetGateway6, setPendingTargetGateway6] = useState('')
   // 既存ラボをエディタで開く時のYAML取得状態（ホームからの「エディタで開く」導線、2026-10-05追加）
   const [loadStatus, setLoadStatus] = useState<{ kind: 'idle' | 'loading' | 'error'; message?: string }>({ kind: 'idle' })
   const { screenToFlowPosition } = useReactFlow()
@@ -1455,6 +1492,10 @@ function TopologyEditorInner() {
       setPendingTargetAddress('')
       setPendingSourceGateway('')
       setPendingTargetGateway('')
+      setPendingSourceAddress6('')
+      setPendingTargetAddress6('')
+      setPendingSourceGateway6('')
+      setPendingTargetGateway6('')
     },
     [edges],
   )
@@ -1463,6 +1504,10 @@ function TopologyEditorInner() {
   const targetAddressResult = useMemo(() => parseIpv4Cidr(pendingTargetAddress), [pendingTargetAddress])
   const sourceGatewayResult = useMemo(() => parseIpv4Gateway(pendingSourceGateway), [pendingSourceGateway])
   const targetGatewayResult = useMemo(() => parseIpv4Gateway(pendingTargetGateway), [pendingTargetGateway])
+  const sourceAddress6Result = useMemo(() => parseIpv6Cidr(pendingSourceAddress6), [pendingSourceAddress6])
+  const targetAddress6Result = useMemo(() => parseIpv6Cidr(pendingTargetAddress6), [pendingTargetAddress6])
+  const sourceGateway6Result = useMemo(() => parseIpv6Gateway(pendingSourceGateway6), [pendingSourceGateway6])
+  const targetGateway6Result = useMemo(() => parseIpv6Gateway(pendingTargetGateway6), [pendingTargetGateway6])
 
   const confirmConnection = useCallback(() => {
     if (!pendingConnection) return
@@ -1474,6 +1519,10 @@ function TopologyEditorInner() {
       targetAddress: targetAddressResult.address,
       sourceGateway: sourceGatewayResult.gateway,
       targetGateway: targetGatewayResult.gateway,
+      sourceAddress6: sourceAddress6Result.address,
+      targetAddress6: targetAddress6Result.address,
+      sourceGateway6: sourceGateway6Result.gateway,
+      targetGateway6: targetGateway6Result.gateway,
     }
     if (editingEdgeId) {
       // 既存接続の編集：idはそのまま、dataだけ入れ替える（2026-10-07追加）
@@ -1505,6 +1554,10 @@ function TopologyEditorInner() {
     targetAddressResult,
     sourceGatewayResult,
     targetGatewayResult,
+    sourceAddress6Result,
+    targetAddress6Result,
+    sourceGateway6Result,
+    targetGateway6Result,
   ])
 
   const cancelConnection = useCallback(() => setPendingConnection(null), [])
@@ -1679,6 +1732,10 @@ function TopologyEditorInner() {
       setPendingTargetAddress(data.targetAddress ?? '')
       setPendingSourceGateway(data.sourceGateway ?? '')
       setPendingTargetGateway(data.targetGateway ?? '')
+      setPendingSourceAddress6(data.sourceAddress6 ?? '')
+      setPendingTargetAddress6(data.targetAddress6 ?? '')
+      setPendingSourceGateway6(data.sourceGateway6 ?? '')
+      setPendingTargetGateway6(data.targetGateway6 ?? '')
       setContextMenu(null)
     },
     [edges],
@@ -1734,7 +1791,7 @@ function TopologyEditorInner() {
       pairSeen.set(pairKey, parallelIndex + 1)
       const parallelCount = pairCounts.get(pairKey) ?? 1
       // PCのアドレスだけをラベルに添える（スイッチのVLANはCLIで設定するのでGUIは知らない、2026-10-14）
-      const addressLabels = [iface?.sourceAddress, iface?.targetAddress].filter(Boolean)
+      const addressLabels = [iface?.sourceAddress, iface?.targetAddress, iface?.sourceAddress6, iface?.targetAddress6].filter(Boolean)
       const vlanSuffix = addressLabels.length > 0 ? ` [${addressLabels.join('/')}]` : ''
 
       // リンクの品質を設定した線は紫、ケーブルを抜いた線は赤の破線にし、ラベルに内容を添える（2026-10-14）
@@ -2185,6 +2242,18 @@ function TopologyEditorInner() {
                         placeholder="デフォルトゲートウェイ（任意、例: 10.0.0.254）"
                       />
                       {sourceGatewayResult.error && <span className="topology-editor__modal-warn">{sourceGatewayResult.error}</span>}
+                      <input
+                        value={pendingSourceAddress6}
+                        onChange={(e) => setPendingSourceAddress6(e.target.value)}
+                        placeholder="IPv6アドレス（任意、例: 2001:db8::1/64）"
+                      />
+                      {sourceAddress6Result.error && <span className="topology-editor__modal-warn">{sourceAddress6Result.error}</span>}
+                      <input
+                        value={pendingSourceGateway6}
+                        onChange={(e) => setPendingSourceGateway6(e.target.value)}
+                        placeholder="IPv6デフォルトゲートウェイ（任意、例: 2001:db8::254）"
+                      />
+                      {sourceGateway6Result.error && <span className="topology-editor__modal-warn">{sourceGateway6Result.error}</span>}
                     </div>
                   )}
                 </div>
@@ -2214,6 +2283,18 @@ function TopologyEditorInner() {
                         placeholder="デフォルトゲートウェイ（任意、例: 10.0.0.1）"
                       />
                       {targetGatewayResult.error && <span className="topology-editor__modal-warn">{targetGatewayResult.error}</span>}
+                      <input
+                        value={pendingTargetAddress6}
+                        onChange={(e) => setPendingTargetAddress6(e.target.value)}
+                        placeholder="IPv6アドレス（任意、例: 2001:db8::2/64）"
+                      />
+                      {targetAddress6Result.error && <span className="topology-editor__modal-warn">{targetAddress6Result.error}</span>}
+                      <input
+                        value={pendingTargetGateway6}
+                        onChange={(e) => setPendingTargetGateway6(e.target.value)}
+                        placeholder="IPv6デフォルトゲートウェイ（任意、例: 2001:db8::1）"
+                      />
+                      {targetGateway6Result.error && <span className="topology-editor__modal-warn">{targetGateway6Result.error}</span>}
                     </div>
                   )}
                 </div>
@@ -2228,7 +2309,11 @@ function TopologyEditorInner() {
                       !!sourceAddressResult.error ||
                       !!sourceGatewayResult.error ||
                       !!targetAddressResult.error ||
-                      !!targetGatewayResult.error
+                      !!targetGatewayResult.error ||
+                      !!sourceAddress6Result.error ||
+                      !!sourceGateway6Result.error ||
+                      !!targetAddress6Result.error ||
+                      !!targetGateway6Result.error
                     }
                   >
                     {pendingConnection.editingEdgeId ? '保存' : '接続'}

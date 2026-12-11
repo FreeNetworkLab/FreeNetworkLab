@@ -1585,6 +1585,24 @@ def is_ipv4(text):
     return len(parts) == 4 and all(p.isascii() and p.isdigit() and 0 <= int(p) <= 255 for p in parts)
 
 
+def is_ipv4_prefix(text):
+    """A.B.C.D/M の形か（ip address の /プレフィックス長 の入力用）"""
+    ip, slash, p = text.partition('/')
+    return bool(slash) and is_ipv4(ip) and p.isascii() and p.isdigit() and 0 <= int(p) <= 32
+
+
+def addr_args_to_cidr(a):
+    """ip address の引数を 'A.B.C.D/M' にする。[A.B.C.D, M.M.M.M]（マスク形式）も [A.B.C.D/M]（プレフィックス長）も受ける。不正なら None"""
+    if len(a) == 1 and is_ipv4_prefix(a[0]):
+        ip, _, p = a[0].partition('/')
+        return f'{ip}/{int(p)}'
+    if len(a) >= 2 and is_ipv4(a[0]):
+        prefix = mask_to_prefix(a[1])
+        if prefix is not None:
+            return f'{a[0]}/{prefix}'
+    return None
+
+
 # ---- パスワード（enable secret / enable password / line console）（2026-10-14〜） ----
 # enable secretはCiscoのtype 9と同じくscryptでハッシュにして持つ。enable password・コンソールの
 # パスワードは平文で持ち、service password-encryptionの時だけtype 7（Ciscoの可逆の簡易暗号）で表示する
@@ -1973,8 +1991,7 @@ def running_svi_lines(cfg):
         if v['description']:
             lines.append(f' description {v["description"]}')
         if v['address']:
-            ip, prefix = v['address'].split('/')
-            lines.append(f' ip address {ip} {prefix_to_mask(int(prefix))}')
+            lines.append(f' ip address {v["address"]}')
         else:
             lines.append(' no ip address')
         for plugin in PLUGINS:
@@ -2809,6 +2826,7 @@ ARG_CHECK = {
     '<maxage>': lambda t: t.isdigit() and 6 <= int(t) <= 40,
     '<mac>': lambda t: parse_mac(t) is not None,
     '<ip>': is_ipv4,
+    '<ipprefix>': is_ipv4_prefix,
     '<ip6>': lambda t: is_ipv6(t),
     '<mask>': lambda t: mask_to_prefix(t) is not None,
     '<count>': lambda t: t.isdigit() and 1 <= int(t) <= 2147483647,
@@ -2842,6 +2860,7 @@ ARG_HELP = {
     '<maxage>': ('<6-40>', 'maximum number of seconds the information in a BPDU is valid'),
     '<mac>': ('H.H.H', '48 bit mac address'),
     '<ip>': ('A.B.C.D', 'IP address'),
+    '<ipprefix>': ('A.B.C.D/M', 'IP address and prefix length (e.g. 10.0.0.1/24)'),
     '<ip6>': ('X:X:X:X::X', 'IPv6 address'),
     '<mask>': ('A.B.C.D', 'IP subnet mask'),
     '<count>': ('<1-2147483647>', 'Number of pings'),
@@ -2933,6 +2952,12 @@ KEYWORD_HELP = {
     'rsa-sig': 'Rivest-Shamir-Adleman Signature',
     'integrity': 'Integrity hash algorithm', 'aggressive-mode': 'Aggressive mode settings', 'match': 'Match values', 'identity': 'Identity',
     'default-router': 'Default routers', 'dns-server': 'DNS servers', 'domain-name': 'Domain name', 'lease': 'Address lease time', 'network': 'Network number and mask',
+    # router ospf/bgp/rip の中の語（? とTab補完に出す。l3.py の router モード）
+    'area': 'OSPF area parameters', 'passive-interface': 'Suppress routing updates on an interface',
+    'default-information': 'Control distribution of default information', 'redistribute': 'Redistribute information from another routing protocol',
+    'router-id': 'Set the router identifier', 'address-family': 'Enter address family configuration mode (BGP)',
+    'version': 'Set routing protocol version (RIP)', 'default-metric': 'Set metric of redistributed routes',
+    'maximum-paths': 'Forward packets over multiple paths',
 }
 
 
@@ -3127,6 +3152,7 @@ class Cli:
             ],
             'svi': common_cfg + [
                 (['ip', 'address', '<ip>', '<mask>'], self.do_svi_address, 'Set the IP address of an interface'),
+                (['ip', 'address', '<ipprefix>'], self.do_svi_address, 'Set the IP address of an interface'),
                 (['no', 'ip', 'address'], lambda a: self.set_svi(address=None), 'Remove the IP address'),
                 (['shutdown'], lambda a: self.set_svi(shutdown=None), 'Shutdown the selected interface'),
                 (['no', 'shutdown'], lambda a: self.set_svi(shutdown=False), 'Enable the selected interface'),
@@ -3466,11 +3492,15 @@ class Cli:
         self.modify(fn)
 
     def do_svi_address(self, a):
-        prefix = mask_to_prefix(a[1])
-        if prefix is None or prefix > 30:
-            print('% Bad mask /' + str(prefix) + ' for address ' + a[0])
+        cidr = addr_args_to_cidr(a)
+        if cidr is None:
+            print("% Invalid input detected at '^' marker.")
             return
-        self.set_svi(address=f'{a[0]}/{prefix}')
+        ip, prefix = cidr.split('/')
+        if int(prefix) > 30:
+            print('% Bad mask /' + prefix + ' for address ' + ip)
+            return
+        self.set_svi(address=cidr)
 
     def set_auth(self, **changes):
         def fn(cfg):

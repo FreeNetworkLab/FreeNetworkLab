@@ -43,6 +43,20 @@ class L3CommandTest(CliTestCase):
         self.configure(['no ip route 10.1.0.0 255.255.255.0'])
         self.assertNotIn('10.1.0.0', self.running_config())
 
+    def test_static_route_accepts_cidr_form(self):
+        # ip route は CIDR 形（/長さ）でも入れられる。サブネットマスク形と同じ経路になる（表示はマスク形）
+        self.configure(['ip route 10.2.0.0/24 192.168.0.9'])
+        self.assertIn('ip route 10.2.0.0 255.255.255.0 192.168.0.9', self.running_config())
+        # マスク形と CIDR 形で同じ経路を指すと1つにまとまる
+        self.configure(['ip route 10.2.0.0 255.255.255.0 192.168.0.9'])
+        self.assertEqual(self.running_config().count('ip route 10.2.0.0'), 1)
+        # CIDR 形での削除（次ホップ省略で宛先ごと）
+        self.configure(['no ip route 10.2.0.0/24'])
+        self.assertNotIn('10.2.0.0', self.running_config())
+        # ホスト部が立っていれば断る
+        out = self.configure(['ip route 10.2.0.1/24 192.168.0.9'])
+        self.assertIn('Inconsistent address and mask', out)
+
     def test_static_route_rejects_host_bits_and_bad_mask(self):
         out = self.configure(['ip route 10.1.0.1 255.255.255.0 192.168.0.2'])
         self.assertIn('Inconsistent address and mask', out)
@@ -51,19 +65,28 @@ class L3CommandTest(CliTestCase):
         self.assertNotIn('ip route', self.running_config())
 
     def test_routed_port(self):
-        out = self.configure(['interface eth2', 'no switchport', 'ip address 10.0.0.1 255.255.255.252'])
+        out = self.configure(['interface eth2', 'no switchport', 'ip address 10.0.0.1/30'])
         self.assertNotIn('%', out)
         config = self.running_config()
         block = config.split('interface eth2\n')[1].split('!')[0]
         self.assertIn(' no switchport', block)
-        self.assertIn(' ip address 10.0.0.1 255.255.255.252', block)
+        self.assertIn(' ip address 10.0.0.1/30', block)
         self.assertNotIn('switchport mode', block)
         # ブリッジに入れるポートからは外れる
         self.assertNotIn('eth2', sw.bridge_ports(sw.load(sw.RUNNING)))
         self.assertIn('eth1', sw.bridge_ports(sw.load(sw.RUNNING)))
 
+    def test_ip_address_accepts_both_mask_and_prefix(self):
+        # 入力はマスク形式（255.255.255.252）でもプレフィックス長（/30）でも受け、表示は /プレフィックス長 に揃える
+        for name, typed in (('eth2', 'ip address 10.0.0.1 255.255.255.252'), ('eth3', 'ip address 10.0.0.5/30')):
+            out = self.configure(['interface ' + name, 'no switchport', typed])
+            self.assertNotIn('%', out)
+        config = self.running_config()
+        self.assertIn('interface eth2\n no switchport\n ip address 10.0.0.1/30\n', config)
+        self.assertIn('interface eth3\n no switchport\n ip address 10.0.0.5/30\n', config)
+
     def test_switchport_back_clears_the_address(self):
-        self.configure(['interface eth2', 'no switchport', 'ip address 10.0.0.1 255.255.255.252'])
+        self.configure(['interface eth2', 'no switchport', 'ip address 10.0.0.1/30'])
         self.configure(['interface eth2', 'switchport'])
         self.assertIn('eth2', sw.bridge_ports(sw.load(sw.RUNNING)))
         block = self.running_config().split('interface eth2\n')[1].split('!')[0]
@@ -71,7 +94,7 @@ class L3CommandTest(CliTestCase):
         self.assertNotIn('no switchport', block)
 
     def test_ip_address_needs_a_routed_port(self):
-        out = self.configure(['interface eth2', 'ip address 10.0.0.1 255.255.255.252'])
+        out = self.configure(['interface eth2', 'ip address 10.0.0.1/30'])
         self.assertIn('switchport', out)
         self.assertNotIn('10.0.0.1', self.running_config())
 
@@ -111,6 +134,9 @@ class TranslationTest(unittest.TestCase):
         self.assertEqual(self.tr('ospf', 'network 10.0.0.0 0.0.0.255 area 0'), ('network 10.0.0.0/24 area 0', None))
         self.assertEqual(self.tr('ospf', 'no network 10.0.0.0 0.0.0.255 area 0'), ('no network 10.0.0.0/24 area 0', None))
         self.assertEqual(self.tr('ospf', 'network 10.0.0.0/24 area 0'), ('network 10.0.0.0/24 area 0', None))
+        # ワイルドカードが正式だが、親切のためサブネットマスクでも受ける（どちらも /24 になる）
+        self.assertEqual(self.tr('ospf', 'network 10.0.0.0 255.255.255.0 area 0'), ('network 10.0.0.0/24 area 0', None))
+        self.assertEqual(self.tr('ospf', 'no network 192.168.2.0 255.255.255.0 area 0'), ('no network 192.168.2.0/24 area 0', None))
         self.assertEqual(self.tr('ospf', 'router-id 1.1.1.1'), ('ospf router-id 1.1.1.1', None))
         self.assertEqual(self.tr('ospf', 'no router-id'), ('no ospf router-id', None))
         self.assertIsNotNone(self.tr('ospf', 'network 10.0.0.0 0.255.0.255 area 0')[1])
@@ -254,11 +280,11 @@ class FrrConfigDisplayTest(CliTestCase):
                       ' match ip address prefix-list ONLY10\n set local-preference 200\n!', config)
 
     def test_helper_address_on_svi_and_routed_port(self):
-        self.configure(['vlan 10', 'interface vlan 10', 'ip address 10.10.0.1 255.255.255.0', 'ip helper-address 10.0.0.5', 'ip helper-address 10.0.0.6',
-                        'exit', 'interface eth2', 'no switchport', 'ip address 10.0.1.1 255.255.255.0', 'ip helper-address 10.0.0.5'])
+        self.configure(['vlan 10', 'interface vlan 10', 'ip address 10.10.0.1/24', 'ip helper-address 10.0.0.5', 'ip helper-address 10.0.0.6',
+                        'exit', 'interface eth2', 'no switchport', 'ip address 10.0.1.1/24', 'ip helper-address 10.0.0.5'])
         config = self.running_config()
-        self.assertIn('interface Vlan10\n ip address 10.10.0.1 255.255.255.0\n ip helper-address 10.0.0.5\n ip helper-address 10.0.0.6\n', config)
-        self.assertIn('interface eth2\n no switchport\n ip address 10.0.1.1 255.255.255.0\n ip helper-address 10.0.0.5\n', config)
+        self.assertIn('interface Vlan10\n ip address 10.10.0.1/24\n ip helper-address 10.0.0.5\n ip helper-address 10.0.0.6\n', config)
+        self.assertIn('interface eth2\n no switchport\n ip address 10.0.1.1/24\n ip helper-address 10.0.0.5\n', config)
         self.configure(['interface vlan 10', 'no ip helper-address 10.0.0.5'])
         config = self.running_config()
         self.assertNotIn('ip helper-address 10.0.0.5\n ip helper-address 10.0.0.6', config)
@@ -274,12 +300,12 @@ class FrrConfigDisplayTest(CliTestCase):
         self.assertIn('IP routing not enabled', self.configure(['interface vlan 10', 'vrrp 1 ip 10.0.0.1']))
 
     def test_vrrp_lines_merge_into_the_interface_block(self):
-        self.configure(['vlan 10', 'interface vlan 10', 'ip address 10.10.0.2 255.255.255.0', 'no shutdown'])
+        self.configure(['vlan 10', 'interface vlan 10', 'ip address 10.10.0.2/24', 'no shutdown'])
         self.store(['interface vlan10', ' vrrp 1 ip 10.10.0.1', ' vrrp 1 priority 120'])
-        self.assertIn('interface Vlan10\n ip address 10.10.0.2 255.255.255.0\n vrrp 1 ip 10.10.0.1\n vrrp 1 priority 120\n', self.running_config())
+        self.assertIn('interface Vlan10\n ip address 10.10.0.2/24\n vrrp 1 ip 10.10.0.1\n vrrp 1 priority 120\n', self.running_config())
 
     def svi10(self):
-        self.configure(['vlan 10', 'interface vlan 10', 'ip address 10.10.0.2 255.255.255.0', 'no shutdown'])
+        self.configure(['vlan 10', 'interface vlan 10', 'ip address 10.10.0.2/24', 'no shutdown'])
 
     def test_track_objects_in_running_config(self):
         self.configure(['track 1 interface eth1 line-protocol', 'track 2 interface vlan 10 line-protocol',
@@ -300,7 +326,7 @@ class FrrConfigDisplayTest(CliTestCase):
         self.svi10()
         self.configure(['track 1 interface eth1 line-protocol', 'interface vlan 10', 'vrrp 1 track 1 decrement 20', 'vrrp 2 track 1'])
         config = self.running_config()
-        self.assertIn(' ip address 10.10.0.2 255.255.255.0\n vrrp 1 track 1 decrement 20\n vrrp 2 track 1 decrement 10\n', config)
+        self.assertIn(' ip address 10.10.0.2/24\n vrrp 1 track 1 decrement 20\n vrrp 2 track 1 decrement 10\n', config)
         self.assertEqual(sw.load(sw.RUNNING)['vrrp_tracks']['vlan10']['1'], {'base': None, 'tracks': {'1': 20}})
         self.configure(['interface vlan 10', 'no vrrp 1 track 1'])
         self.assertNotIn('vrrp 1 track', self.running_config())
@@ -360,12 +386,12 @@ class FrrConfigDisplayTest(CliTestCase):
         sw.save(sw.RUNNING, cfg)
 
     def test_router_block_and_interface_block_in_running_config(self):
-        self.configure(['vlan 10', 'interface vlan 10', 'ip address 10.10.0.1 255.255.255.0', 'no shutdown'])
+        self.configure(['vlan 10', 'interface vlan 10', 'ip address 10.10.0.1/24', 'no shutdown'])
         self.store(l3.parse_frr_config(TranslationTest.FRR_OUTPUT))
         config = self.running_config()
         self.assertIn('router ospf 1\n router-id 1.1.1.1\n network 10.10.0.0 0.0.0.255 area 0\n!', config)
         # interface vlan10 の塊は、swcliの interface Vlan10 の下に入る（別の塊として出ない）
-        self.assertIn('interface Vlan10\n ip address 10.10.0.1 255.255.255.0\n ip ospf cost 5\n', config)
+        self.assertIn('interface Vlan10\n ip address 10.10.0.1/24\n ip ospf cost 5\n', config)
         self.assertNotIn('interface vlan10', config)
 
     def test_router_command_needs_ip_routing(self):
@@ -438,21 +464,21 @@ class IpsecCommandTest(CliTestCase):
         self.assertIn('hostname SW9', config)
 
     def test_crypto_map_on_svi_and_routed_port(self):
-        self.configure(self.SETUP + ['interface vlan 10', 'ip address 198.18.1.1 255.255.255.0', 'crypto map CM',
+        self.configure(self.SETUP + ['interface vlan 10', 'ip address 198.18.1.1/24', 'crypto map CM',
                                      'exit', 'interface eth3', 'no switchport', 'crypto map CM'])
         config = self.running_config()
-        self.assertIn('interface Vlan10\n ip address 198.18.1.1 255.255.255.0\n crypto map CM', config)
+        self.assertIn('interface Vlan10\n ip address 198.18.1.1/24\n crypto map CM', config)
         self.assertIn('interface eth3\n no switchport', config)
         self.assertEqual(config.count(' crypto map CM'), 2)
         self.configure(['interface vlan 10', 'no crypto map CM'])
         self.assertEqual(self.running_config().count(' crypto map CM'), 1)
 
     def test_tunnel_interface(self):
-        out = self.configure(self.SETUP + ['interface tunnel 0', 'ip address 172.16.0.1 255.255.255.252', 'tunnel source vlan10',
+        out = self.configure(self.SETUP + ['interface tunnel 0', 'ip address 172.16.0.1/30', 'tunnel source vlan10',
                                            'tunnel destination 198.18.1.2', 'tunnel protection ipsec profile PROF'])
         self.assertNotIn('%', out)
         config = self.running_config()
-        self.assertIn('interface Tunnel0\n ip address 172.16.0.1 255.255.255.252\n tunnel source vlan10\n tunnel destination 198.18.1.2\n tunnel protection ipsec profile PROF', config)
+        self.assertIn('interface Tunnel0\n ip address 172.16.0.1/30\n tunnel source vlan10\n tunnel destination 198.18.1.2\n tunnel protection ipsec profile PROF', config)
         self.configure(['interface tunnel 0', 'tunnel mode ipsec ipv4', 'shutdown'])
         config = self.running_config()
         self.assertIn(' tunnel mode ipsec ipv4', config)
@@ -540,23 +566,23 @@ class AclCommandTest(CliTestCase):
         self.assertNotIn('access-list', self.running_config())
 
     def test_config_commands_pass_through_inside_an_acl(self):
-        self.configure(['ip access-list extended E', 'permit ip any any', 'vlan 10', 'interface vlan 10', 'ip address 10.10.0.1 255.255.255.0'])
+        self.configure(['ip access-list extended E', 'permit ip any any', 'vlan 10', 'interface vlan 10', 'ip address 10.10.0.1/24'])
         config = self.running_config()
-        self.assertIn('interface Vlan10\n ip address 10.10.0.1 255.255.255.0', config)
+        self.assertIn('interface Vlan10\n ip address 10.10.0.1/24', config)
         self.assertIn(' 10 permit ip any any', config)
 
     def test_access_group_on_svi_and_routed_port(self):
-        self.configure(['ip access-list extended E', 'permit ip any any', 'exit', 'vlan 10', 'interface vlan 10', 'ip address 10.10.0.1 255.255.255.0',
-                        'ip access-group E in', 'ip access-group E out', 'exit', 'interface eth2', 'no switchport', 'ip address 10.0.1.1 255.255.255.0', 'ip access-group E in'])
+        self.configure(['ip access-list extended E', 'permit ip any any', 'exit', 'vlan 10', 'interface vlan 10', 'ip address 10.10.0.1/24',
+                        'ip access-group E in', 'ip access-group E out', 'exit', 'interface eth2', 'no switchport', 'ip address 10.0.1.1/24', 'ip access-group E in'])
         config = self.running_config()
-        self.assertIn('interface Vlan10\n ip address 10.10.0.1 255.255.255.0\n ip access-group E in\n ip access-group E out\n', config)
-        self.assertIn('interface eth2\n no switchport\n ip address 10.0.1.1 255.255.255.0\n ip access-group E in\n', config)
+        self.assertIn('interface Vlan10\n ip address 10.10.0.1/24\n ip access-group E in\n ip access-group E out\n', config)
+        self.assertIn('interface eth2\n no switchport\n ip address 10.0.1.1/24\n ip access-group E in\n', config)
         plugin = sw.PLUGINS[0]
         self.assertEqual(sorted(plugin.acl_applications(sw.load(sw.RUNNING))), [('eth2', 'in', 'E'), ('vlan10', 'in', 'E'), ('vlan10', 'out', 'E')])
         self.configure(['interface vlan 10', 'no ip access-group out'])
         self.assertNotIn('access-group E out', self.running_config())
         self.configure(['interface vlan 10', 'no ip access-group E in'])
-        self.assertNotIn('interface Vlan10\n ip address 10.10.0.1 255.255.255.0\n ip access-group', self.running_config())
+        self.assertNotIn('interface Vlan10\n ip address 10.10.0.1/24\n ip access-group', self.running_config())
 
     def test_access_group_needs_in_or_out_and_a_routed_port(self):
         self.assertIn('Invalid', self.configure(['interface vlan 10', 'ip access-group E sideways']))
@@ -798,8 +824,8 @@ class Ipv6TunnelSpecTest(unittest.TestCase):
 
 class IpInterfaceBriefTest(CliTestCase):
     def test_routed_port_and_tunnel_addresses_are_listed(self):
-        self.configure(['interface eth2', 'no switchport', 'ip address 10.0.0.1 255.255.255.252', 'exit',
-                        'interface tunnel 0', 'ip address 172.16.0.1 255.255.255.252', 'tunnel source 10.0.0.1', 'tunnel destination 10.0.0.2'])
+        self.configure(['interface eth2', 'no switchport', 'ip address 10.0.0.1/30', 'exit',
+                        'interface tunnel 0', 'ip address 172.16.0.1/30', 'tunnel source 10.0.0.1', 'tunnel destination 10.0.0.2'])
         out = self.run_lines(['show ip interface brief'])
         eth2 = [line for line in out.splitlines() if line.startswith('Ethernet2') or line.startswith('eth2') or ' 10.0.0.1 ' in line]
         self.assertTrue(any('10.0.0.1' in line and 'manual' in line for line in eth2), out)

@@ -31,6 +31,9 @@ const httpServer = createServer()
 const wss = new WebSocketServer({ server: httpServer, path: '/console' })
 
 wss.on('connection', (client, req) => {
+  // 打鍵ごとの小さなフレームが Nagle アルゴリズムで溜め込まれて、コンソールの反応がもたつくのを防ぐ
+  // （端末の中継では定番の設定。往復のたびに最大数十ミリ秒の遅れが乗るため）
+  client._socket?.setNoDelay(true)
   const { searchParams } = new URL(req.url, 'http://localhost')
   const sessionId = searchParams.get('sessionId')
   if (!sessionId) {
@@ -70,6 +73,7 @@ function connectUpstream(client, sessionId, token) {
   })
 
   upstream.on('open', () => {
+    upstream._socket?.setNoDelay(true)   // アップストリーム側も Nagle を切る（上と同じ理由）
     // クライアント→アップストリーム
     client.on('message', (data) => {
       // wsライブラリはmessageイベントでdataをBufferとして渡してくる。そのままsend(buffer)すると

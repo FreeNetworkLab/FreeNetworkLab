@@ -307,12 +307,56 @@ def interface_reject(line, exists):
     return None
 
 
+def mask_to_prefix(mask):
+    """255.255.255.0 → 24。連続していないマスクや、マスクでない文字列なら None"""
+    import ipaddress
+    try:
+        return ipaddress.ip_network(f'0.0.0.0/{mask}').prefixlen
+    except ValueError:
+        return None
+
+
+def ospf_mask_to_prefix(m):
+    """OSPF の network のマスク部を /プレフィックス長 にする。Cisco 正式のワイルドカード（0.0.0.255）を
+    優先し、だめなら親切のためサブネットマスク（255.255.255.0）としても受ける。どちらでもなければ None"""
+    try:
+        inv = '.'.join(str(255 - int(x)) for x in m.split('.'))
+    except ValueError:
+        inv = None
+    if inv is not None:
+        p = mask_to_prefix(inv)
+        if p is not None:
+            return p
+    return mask_to_prefix(m)
+
+
 def alias_line(line, exists):
     """FRR には無い、Cisco の書き方を、FRR の書き方に直した行にする（直す必要が無ければ None）：
-    interface e1 → interface eth1、show ip interface brief → show interface brief"""
+    interface e1 → interface eth1、show ip interface brief → show interface brief、
+    router ospf 1 → router ospf（FRR はインスタンス番号を別扱いにするので落とす）、
+    ip address 192.168.1.254 255.255.255.0 → ip address 192.168.1.254/24"""
     m = re.match(r'^(\s*)sh(?:o(?:w)?)?\s+ip\s+int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+br(?:i(?:e(?:f)?)?)?\s*$', line, re.I)
     if m:
         return f'{m.group(1)}show interface brief'
+    # router ospf 1 → router ospf（Cisco のプロセス番号は、FRR では ospfd をインスタンスモードで起動した時だけ使える。
+    # このルーターは普通のモードなので、番号を落とす。vrf などの後ろの語は残す）。ospf6 には番号が付かないので当たらない
+    m = re.match(r'^(\s*(?:no\s+)?)router\s+ospf\s+\d+\b(.*)$', line, re.I)
+    if m:
+        rest = m.group(2).rstrip()
+        return f'{m.group(1)}router ospf' + rest
+    # ip address A.B.C.D M.M.M.M → ip address A.B.C.D/プレフィックス（FRR はマスク形式を受け付けない）
+    m = re.match(r'^(\s*)(no\s+)?ip\s+add(?:r(?:e(?:s(?:s)?)?)?)?\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+\.\d+)\b(.*)$', line, re.I)
+    if m:
+        prefix = mask_to_prefix(m.group(4))
+        if prefix is not None:
+            return f'{m.group(1)}{m.group(2) or ""}ip address {m.group(3)}/{prefix}' + m.group(5).rstrip()
+    # network A.B.C.D <ワイルドカード|サブネットマスク> area N → network A.B.C.D/プレフィックス area N
+    # （FRR の ospfd は /長さ 形しか受けない。Cisco 風のワイルドカードもサブネットマスクも通す。area があるので OSPF の network と分かる）
+    m = re.match(r'^(\s*(?:no\s+)?)network\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+\.\d+)\s+area\s+(\S+)\s*$', line, re.I)
+    if m:
+        prefix = ospf_mask_to_prefix(m.group(3))
+        if prefix is not None:
+            return f'{m.group(1)}network {m.group(2)}/{prefix} area {m.group(4)}'
     return alias_interface_line(line, exists)
 
 

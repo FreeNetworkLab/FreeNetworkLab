@@ -634,7 +634,7 @@ class CliTest(CliTestCase):
             'interface eth4', 'shutdown', 'no cdp enable', 'exit',
             # SVIはCiscoと同じく作った時はshutdown。no shutdownした状態はrunning-configに何も出ないので、
             # 流し込み直すとshutdownに戻る（Ciscoも同じ）。ここではshutdownのままで往復を確かめる
-            'interface vlan 10', 'ip address 192.168.10.2 255.255.255.0', 'exit',
+            'interface vlan 10', 'ip address 192.168.10.2/24', 'exit',
             'ip default-gateway 192.168.10.1',
             'line console 0', 'password 7 0822455D0A16', 'login', 'exit',
         ])
@@ -657,7 +657,7 @@ class CliTest(CliTestCase):
             self.assertEqual(second_cfg.get(key), first_cfg.get(key), key)
 
     def test_svi_shutdown(self):
-        self.configure(['interface vlan 10', 'ip address 10.0.0.2 255.255.255.0'])
+        self.configure(['interface vlan 10', 'ip address 10.0.0.2/24'])
         self.assertIn(' shutdown', self.running_config())
         self.configure(['interface vlan 10', 'no shutdown'])
         self.assertNotIn(' shutdown', self.running_config())

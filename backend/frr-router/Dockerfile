@@ -14,9 +14,13 @@
 #                           IPv6 のトランスポートのトンネル（ip6gre）。interface e1 → eth1 の読み替え、show ip interface brief、管理用 eth0 の経路を show ip route に出さない
 #   fnl/frr:9（2026-12-11）：interface の名前を、実在するもの（eth・そのサブインターフェース・Cisco 風の別名・tunnel）だけに絞る。
 #                           t1・s1・ppp0 など実在しない名前は弾く（FRR は無い名前の interface も黙って作ってしまうため）
+#   fnl/frr:10（2026-12-11）：router ospf 1（Cisco のプロセス番号）を router ospf に読み替え（FRR は普通のモードでは番号を受け付けないため）。
+#                            ip address A.B.C.D M.M.M.M（マスク形式）を ip address A.B.C.D/M（プレフィックス長）に読み替え
+#   fnl/frr:11（2026-12-11）：OSPF の network A.B.C.D <ワイルドカード|サブネットマスク> area N を network A.B.C.D/M area N に読み替え
+#                            （FRR の ospfd は /長さ 形しか受けないため。Cisco 風のワイルドカードもサブネットマスクも通せるようにする）
 #   bypass-lan は外してある（同じセグメントの相手との通信が暗号化されなくなるため。docs/ipsec-spike.md）
 #
-#   docker build -f backend/frr-router/Dockerfile -t fnl/frr:9 .      ← リポジトリのルートで
+#   docker build -f backend/frr-router/Dockerfile -t fnl/frr:11 .      ← リポジトリのルートで
 FROM quay.io/frrouting/frr:10.2.1
 RUN apk add --no-cache lldpd nftables conntrack-tools dnsmasq strongswan kea-dhcp6 \
  && printf 'bypass-lan {\n  load = no\n}\n' > /etc/strongswan.d/charon/bypass-lan.conf

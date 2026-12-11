@@ -252,6 +252,41 @@ class AliasInterfaceTest(unittest.TestCase):
                      'ip address 10.0.0.1/24', 'router ospf'):
             self.assertIsNone(rtext.interface_reject(line, ex), line)
 
+    def test_router_ospf_instance_number_is_dropped(self):
+        # FRR は router ospf N（インスタンス番号）を普通のモードでは受け付けないので、番号を落とす
+        ex = self.have('eth1')
+        for line, want in (('router ospf 1', 'router ospf'), ('  router ospf 100  ', '  router ospf'),
+                           ('no router ospf 1', 'no router ospf'), ('router ospf 1 vrf red', 'router ospf vrf red')):
+            self.assertEqual(rtext.alias_line(line, ex), want, line)
+        # 番号の無い router ospf、ospf6（番号は付かない）、別のコマンドは触らない
+        for line in ('router ospf', 'router ospf6', 'router bgp 65000', 'router rip'):
+            self.assertIsNone(rtext.alias_line(line, ex), line)
+
+    def test_ip_address_netmask_is_turned_into_cidr(self):
+        # FRR はマスク形式（ip address A.B.C.D M.M.M.M）を受け付けないので、CIDR に直す
+        ex = self.have('eth1')
+        for line, want in (('ip address 192.168.1.254 255.255.255.0', 'ip address 192.168.1.254/24'),
+                           ('  ip address 10.0.0.1 255.255.255.252', '  ip address 10.0.0.1/30'),
+                           ('ip addr 172.16.0.1 255.255.0.0', 'ip address 172.16.0.1/16'),
+                           ('no ip address 192.168.1.254 255.255.255.0', 'no ip address 192.168.1.254/24')):
+            self.assertEqual(rtext.alias_line(line, ex), want, line)
+        # すでに CIDR、連続していないマスク、マスクでない語は触らない
+        for line in ('ip address 10.0.0.1/24', 'ip address 10.0.0.1 255.0.255.0', 'ip address dhcp'):
+            self.assertIsNone(rtext.alias_line(line, ex), line)
+
+    def test_ospf_network_wildcard_or_mask_is_turned_into_cidr(self):
+        # FRR の ospfd は network A.B.C.D/M area N しか受けない。Cisco 風のワイルドカードも
+        # サブネットマスクも /長さ に直す（area があるので OSPF の network と分かる）
+        ex = self.have('eth1')
+        for line, want in (('network 192.168.1.0 0.0.0.255 area 0', 'network 192.168.1.0/24 area 0'),
+                           ('network 192.168.1.0 255.255.255.0 area 0', 'network 192.168.1.0/24 area 0'),
+                           ('network 10.0.0.0 0.0.0.3 area 1', 'network 10.0.0.0/30 area 1'),
+                           ('no network 172.16.0.0 0.0.255.255 area 2', 'no network 172.16.0.0/16 area 2')):
+            self.assertEqual(rtext.alias_line(line, ex), want, line)
+        # すでに CIDR、BGP の network（mask キーワード・area 無し）は触らない（FRR がそのまま受ける）
+        for line in ('network 192.168.1.0/24 area 0', 'network 172.20.0.0 mask 255.255.255.0'):
+            self.assertIsNone(rtext.alias_line(line, ex), line)
+
 
 class TestIpv6Router(unittest.TestCase):
     """ルーターの IPv6 の ACL・DHCPv6（2026-12-10）"""

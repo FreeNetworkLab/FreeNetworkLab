@@ -184,6 +184,15 @@ def parse_net(ip, mask, mask_to_prefix, is_ipv4):
     return str(net), None
 
 
+def parse_net_cidr(prefix_text):
+    """`ip route 10.0.0.0/24 …` の 'a.b.c.d/p' を検証して返す。ホスト部が立っていたらエラー文を返す"""
+    ip, _, p = prefix_text.partition('/')
+    net = ipaddress.ip_network(prefix_text, strict=False)
+    if str(net.network_address) != ip:
+        return None, '% Inconsistent address and mask'
+    return str(net), None
+
+
 # ---- Cisco風の書き方 ⇄ FRRの書き方（コンテナの外でもテストできる純粋な関数） ----
 
 KEEP_PREFIXES = ('router ', 'interface ', 'route-map ', 'ip prefix-list ', 'ipv6 prefix-list ', 'ip as-path ', 'ip community-list ', 'bfd')  # access-list はACL（acl.py）の写しなので除く
@@ -197,6 +206,13 @@ def wildcard_to_prefix(wildcard, is_ipv4, mask_to_prefix):
         return None
     inverse = '.'.join(str(255 - int(x)) for x in wildcard.split('.'))
     return mask_to_prefix(inverse)
+
+
+def wildcard_or_mask_to_prefix(x, is_ipv4, mask_to_prefix):
+    """OSPF の network のマスク部を /プレフィックス長 にする。Cisco 正式のワイルドカード（0.0.0.255）を優先し、
+    それで解けなければ、親切のためサブネットマスク（255.255.255.0）としても受ける。どちらでもなければ None"""
+    p = wildcard_to_prefix(x, is_ipv4, mask_to_prefix)
+    return p if p is not None else (mask_to_prefix(x) if is_ipv4(x) else None)
 
 
 def classful_prefix(ip):
@@ -241,7 +257,7 @@ def translate_router_command(proto, tokens, is_ipv4, mask_to_prefix):
             if '/' in body[1]:
                 pass  # FRRの書き方のまま
             else:
-                prefix = wildcard_to_prefix(body[2], is_ipv4, mask_to_prefix)
+                prefix = wildcard_or_mask_to_prefix(body[2], is_ipv4, mask_to_prefix)
                 if not is_ipv4(body[1]) or prefix is None:
                     return None, "% Invalid input detected at '^' marker."
                 body = ['network', f'{body[1]}/{prefix}', 'area', body[4]]
@@ -565,8 +581,7 @@ class L3Plugin:
         if p.get('description'):
             lines.append(f' description {p["description"]}')
         if p.get('address'):
-            ip, prefix = p['address'].split('/')
-            lines.append(f' ip address {ip} {self.sw.prefix_to_mask(int(prefix))}')
+            lines.append(f' ip address {p["address"]}')
         else:
             lines.append(' no ip address')
         lines += self.interface_extra_lines(cfg, name)
@@ -617,8 +632,7 @@ class L3Plugin:
             t = cfg['tunnels'][n]
             out.append(f'interface Tunnel{n}')
             if t.get('address'):
-                ip, prefix = t['address'].split('/')
-                out.append(f' ip address {ip} {self.sw.prefix_to_mask(int(prefix))}')
+                out.append(f' ip address {t["address"]}')
             else:
                 out.append(' no ip address')
             out += ipsec.tunnel_lines(t.get('tunnel', {}))
@@ -755,34 +769,55 @@ class L3Plugin:
                 print(err)
             return net
 
-        def add_route(a):
-            net = route_args(a)
-            if net is None:
-                return
-            if not sw.is_ipv4(a[2]):
-                print("% Invalid input detected at '^' marker.")
-                return
-
+        def store_route(net, nh):
             def change(cfg):
-                routes = [r for r in cfg.get('routes', []) if not (r.get('net') == net and r.get('nh') == a[2])]
-                routes.append({'net': net, 'nh': a[2]})
+                routes = [r for r in cfg.get('routes', []) if not (r.get('net') == net and r.get('nh') == nh)]
+                routes.append({'net': net, 'nh': nh})
                 cfg['routes'] = routes
 
             cli.modify(change)
 
-        def del_route(a):
-            net = route_args(a)
-            if net is None:
-                return
-
+        def remove_route(net, nh):
             def change(cfg):
-                routes = [r for r in cfg.get('routes', []) if not (r.get('net') == net and (len(a) < 3 or r.get('nh') == a[2]))]
+                routes = [r for r in cfg.get('routes', []) if not (r.get('net') == net and (nh is None or r.get('nh') == nh))]
                 if routes:
                     cfg['routes'] = routes
                 else:
                     cfg.pop('routes', None)
 
             cli.modify(change)
+
+        def add_route(a):  # ip route A.B.C.D M.M.M.M A.B.C.D（宛先・サブネットマスク・next-hop）
+            net = route_args(a)
+            if net is None:
+                return
+            if not sw.is_ipv4(a[2]):
+                print("% Invalid input detected at '^' marker.")
+                return
+            store_route(net, a[2])
+
+        def del_route(a):
+            net = route_args(a)
+            if net is None:
+                return
+            remove_route(net, a[2] if len(a) > 2 else None)
+
+        def add_route_p(a):  # ip route A.B.C.D/M A.B.C.D（宛先を /長さ で。next-hop）
+            net, err = parse_net_cidr(a[0])
+            if err:
+                print(err)
+                return
+            if not sw.is_ipv4(a[1]):
+                print("% Invalid input detected at '^' marker.")
+                return
+            store_route(net, a[1])
+
+        def del_route_p(a):
+            net, err = parse_net_cidr(a[0])
+            if err:
+                print(err)
+                return
+            remove_route(net, a[1] if len(a) > 1 else None)
 
         def set_routing6(on):
             def fn(_args):
@@ -870,11 +905,11 @@ class L3Plugin:
             if not sw.port_cfg(cli.cfg(), name).get('routed'):
                 print('% This is a switchport. Use "no switchport" to make it a routed port first.')
                 return
-            prefix = sw.mask_to_prefix(a[1])
-            if not sw.is_ipv4(a[0]) or prefix is None:
+            cidr = sw.addr_args_to_cidr(a)
+            if cidr is None:
                 print("% Invalid input detected at '^' marker.")
                 return
-            cli.modify(lambda cfg: sw.port_cfg(cfg, name).update({'address': f'{a[0]}/{prefix}'}))
+            cli.modify(lambda cfg: sw.port_cfg(cfg, name).update({'address': cidr}))
 
         def no_ip_address(_args):
             name = single_port()
@@ -983,6 +1018,11 @@ class L3Plugin:
                 cli.frr_af = None
                 return
             self.run_config(cli, [cli.frr_router] + ([af] if af else []), command)
+
+        def router_kw(keyword):
+            # router ospf/bgp/rip の中の主な語を ? とTab補完に出すための入口。実体は router_line（FRRへ翻訳して渡す）に戻す。
+            # 無い語（distance 等）は従来どおり <line> の網で router_line に落ちる
+            return lambda a: router_line([keyword + (' ' + a[0] if a else '')])
 
         def router_exit(a):
             if getattr(cli, 'frr_af', None):
@@ -2069,11 +2109,11 @@ class L3Plugin:
             return fn
 
         def tunnel_address(a):
-            prefix = sw.mask_to_prefix(a[1])
-            if prefix is None or prefix > 30 or not sw.is_ipv4(a[0]):
+            cidr = sw.addr_args_to_cidr(a)
+            if cidr is None or int(cidr.split('/')[1]) > 30:
                 print("% Invalid input detected at '^' marker.")
                 return
-            tunnel_change(lambda t: t.__setitem__('address', f'{a[0]}/{prefix}'))
+            tunnel_change(lambda t: t.__setitem__('address', cidr))
 
         def tunnel_no_address(_a):
             tunnel_change(lambda t: t.pop('address', None))
@@ -2215,6 +2255,7 @@ class L3Plugin:
             (['exit'], cli.do_exit, 'Exit from the current mode'),
             (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
             (['ip', 'address', '<ip>', '<mask>'], tunnel_address, 'Set the IP address of the tunnel'),
+            (['ip', 'address', '<ipprefix>'], tunnel_address, 'Set the IP address of the tunnel'),
             (['no', 'ip', 'address'], tunnel_no_address, 'Remove the IP address'),
             (['ipv6', 'address', '<line>'], ip6_address, 'Configure IPv6 address on interface'),
             (['no', 'ipv6', 'address'], no_ip6_address, 'Remove the IPv6 addresses'),
@@ -2308,6 +2349,23 @@ class L3Plugin:
                 (['exit'], router_exit, 'Exit from the current mode'),
                 (['exit-address-family'], lambda a: setattr(cli, 'frr_af', None), 'Exit from Address Family configuration mode'),
                 (['do', '<line>'], cli.do_do, 'To run exec commands in config mode'),
+                # router ospf/bgp/rip でよく使う語を ? とTab補完に出す（実体は router_line。ここに無い語も <line> で router_line に渡る）。
+                # OSPF・BGP・RIP をまとめた広めの一覧（モードごとに出し分けないが、使える語はそのまま通る）
+                # network は実行時は <line> でまとめて router_line に渡す（OSPF/BGP/RIP の翻訳はそこで行う）。
+                # <ip>・<ipprefix> は ? とTab補完に A.B.C.D / A.B.C.D/M を出すためだけに置く（実行時は <line> が先に拾う）
+                (['network', '<ip>'], router_kw('network'), 'Enable routing on an IP network'),
+                (['network', '<ipprefix>'], router_kw('network'), 'Enable routing on an IP network'),
+                (['network', '<line>'], router_kw('network'), 'Enable routing on an IP network'),
+                (['area', '<line>'], router_kw('area'), 'OSPF area parameters'),
+                (['passive-interface', '<line>'], router_kw('passive-interface'), 'Suppress routing updates on an interface'),
+                (['default-information', '<line>'], router_kw('default-information'), 'Control distribution of default information'),
+                (['redistribute', '<line>'], router_kw('redistribute'), 'Redistribute information from another routing protocol'),
+                (['router-id', '<line>'], router_kw('router-id'), 'Set the router identifier'),
+                (['neighbor', '<line>'], router_kw('neighbor'), 'Specify a neighbor router (BGP/RIP)'),
+                (['address-family', '<line>'], router_kw('address-family'), 'Enter address family configuration mode (BGP)'),
+                (['version', '<line>'], router_kw('version'), 'Set routing protocol version (RIP)'),
+                (['default-metric', '<line>'], router_kw('default-metric'), 'Set metric of redistributed routes'),
+                (['maximum-paths', '<line>'], router_kw('maximum-paths'), 'Forward packets over multiple paths'),
                 (['<line>'], router_line, 'Routing protocol command'),
             ],
             'svi': iface_entries + crypto_if_entries,
@@ -2330,13 +2388,17 @@ class L3Plugin:
                 (['ip', 'routing'], set_routing(True), 'Enable IP routing'),
                 (['no', 'ip', 'routing'], set_routing(False), 'Disable IP routing'),
                 (['ip', 'route', '<ip>', '<mask>', '<ip>'], add_route, 'Establish static routes'),
+                (['ip', 'route', '<ipprefix>', '<ip>'], add_route_p, 'Establish static routes'),
                 (['no', 'ip', 'route', '<ip>', '<mask>'], del_route, 'Remove static routes'),
                 (['no', 'ip', 'route', '<ip>', '<mask>', '<ip>'], del_route, 'Remove a static route'),
+                (['no', 'ip', 'route', '<ipprefix>'], del_route_p, 'Remove static routes'),
+                (['no', 'ip', 'route', '<ipprefix>', '<ip>'], del_route_p, 'Remove a static route'),
             ],
             'interface': iface_entries + crypto_if_entries + [
                 (['no', 'switchport'], no_switchport, 'Make the interface a routed port'),
                 (['switchport'], switchport, 'Set the interface to switchport (Layer 2) mode'),
                 (['ip', 'address', '<ip>', '<mask>'], ip_address, 'Set the IP address of a routed port'),
+                (['ip', 'address', '<ipprefix>'], ip_address, 'Set the IP address of a routed port'),
                 (['no', 'ip', 'address'], no_ip_address, 'Remove the IP address'),
             ],
         }

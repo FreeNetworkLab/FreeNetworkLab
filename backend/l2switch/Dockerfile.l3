@@ -18,10 +18,14 @@
 #   fnl/l3switch:13 に、IPsec（crypto isakmp / ipsec / map、interface Tunnel の GRE・GRE over IPsec・VTI。strongSwan、ipsec.py）も含める（2026-12-08）
 #   fnl/l3switch:14（2026-12-10〜）：IPv6（ipv6 unicast-routing、ipv6 address、ipv6 route、OSPFv3＝ospf6d、RIPng＝ripngd、RA、ACL、show ipv6 …、ping・traceroute ipv6）。
 #     DHCPv6 は Kea の kea-dhcp6（アドレス・ステートレス・プレフィックス委任）、リレーは fnl-dhcp6-relay。IPv6 のトンネル（ip6gre）
+#   fnl/l3switch:15（2026-12-11〜）：ip address の表記をプレフィックス長（10.0.0.1/24）に統一（ルーターと揃える）。running-config の
+#     ルーテッドポート・SVI・トンネルの ip address を /M で出す。入力はマスク形式（255.255.255.0）でもプレフィックス長でも受ける
+#   fnl/l3switch:16（2026-12-11〜）：静的経路 ip route を CIDR 形（10.0.0.0/24）でも入れられるようにする（マスク形式と同じ）。
+#     router サブモードの network ? / Tab に A.B.C.D・A.B.C.D/M を出す（l3.py のみ更新。土台は l2switch:18 のまま）
 #
-#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:17 .                      ← リポジトリのルートで
-#   docker build -f backend/l2switch/Dockerfile.l3 -t fnl/l3switch:14 .
-ARG BASE=fnl/l2switch:17
+#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:18 .                      ← リポジトリのルートで
+#   docker build -f backend/l2switch/Dockerfile.l3 -t fnl/l3switch:16 .
+ARG BASE=fnl/l2switch:18
 FROM ${BASE}
 RUN apk add --no-cache frr nftables dhcp-helper conntrack-tools dnsmasq strongswan kea-dhcp6 \
  && printf 'bypass-lan {\n  load = no\n}\n' > /etc/strongswan.d/charon/bypass-lan.conf \

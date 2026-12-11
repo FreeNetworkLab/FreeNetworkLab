@@ -18,8 +18,10 @@
 #
 #   fnl/l2switch:16（2026-12-08〜）：プラグインの拡張点を追加（DHCPプールのモード dhcp-config、キーワードのヘルプ。L2スイッチの動きは変わらない）
 #   fnl/l2switch:17（2026-12-10〜）：ping に IPv6（ping ipv6 X、ping X）。L3 スイッチの IPv6 の土台（l3switch:14）
+#   fnl/l2switch:18（2026-12-11〜）：interface vlan の ip address の表記をプレフィックス長（10.0.0.1/24）に統一（ルーター・L3 と揃える）。
+#                                   入力はマスク形式（255.255.255.0）でもプレフィックス長でも受ける（swcli は L2/L3 共通）
 #
-#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:17 .      ← リポジトリのルートで
+#   docker build -f backend/l2switch/Dockerfile -t fnl/l2switch:18 .      ← リポジトリのルートで
 
 # mstpdはAlpineのパッケージに無いのでソースから作る。コンテナの中で動かすための改修はmstpd/fnl.patch
 FROM alpine:3.22 AS mstpd
